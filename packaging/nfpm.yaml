@@ -1,0 +1,27 @@
+name: apus
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+release: 1
+maintainer: rownix101 <218974698+rownix101@users.noreply.github.com>
+description: Linux terminal emulator built with Rust and wgpu
+homepage: https://github.com/rownix101/Apus
+license: All rights reserved
+contents:
+  - src: target/release/apus
+    dst: /usr/bin/apus
+    file_info:
+      mode: 0755
+  - src: icons/apus.desktop
+    dst: /usr/share/applications/apus.desktop
+  - src: icons/apus.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/apus.svg
+  - src: icons/apus-symbolic.svg
+    dst: /usr/share/icons/hicolor/symbolic/apps/apus-symbolic.svg
+overrides:
+  deb:
+    depends: [libc6, libgcc-s1, fontconfig, libvulkan1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxi6, libxrandr2, libxcursor1, libwayland-client0]
+  rpm:
+    depends: [glibc, libgcc, fontconfig, vulkan-loader, libxkbcommon, libxkbcommon-x11, libX11, libXi, libXrandr, libXcursor, libwayland-client]
+  archlinux:
+    depends: [glibc, gcc-libs, fontconfig, vulkan-icd-loader, libxkbcommon, libxkbcommon-x11, libx11, libxi, libxrandr, libxcursor, wayland]

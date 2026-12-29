@@ -1,0 +1,71 @@
+name: Linux packages
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-26.04
+            arch: amd64
+            sha256: e0bdebb4da741c4aa36a807543769fef350f0c9c444e4838b57477162af75456
+          - runner: ubuntu-26.04-arm
+            arch: arm64
+            sha256: d6ea210a9bb2807674e260229d20d8132ea43b355b97705517b1732334bcbdba
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install nFPM
+        run: |
+          test "$(dpkg --print-architecture)" = "${{ matrix.arch }}"
+          curl -fsSL --retry 3 -o nfpm.deb https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_${{ matrix.arch }}.deb
+          echo "${{ matrix.sha256 }}  nfpm.deb" | sha256sum -c -
+          sudo dpkg -i nfpm.deb
+      - name: Build and test
+        run: |
+          rustup default stable
+          cargo build --release --locked
+          cargo test --release --locked
+      - name: Package
+        run: packaging/build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: apus-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: apus-*
+          merge-multiple: true
+          path: dist
+      - name: Publish packages and checksums
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          packages=(*.deb *.rpm *.pkg.tar.zst)
+          test "${#packages[@]}" -eq 6
+          sha256sum "${packages[@]}" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Apus $GITHUB_REF_NAME" \
+            --notes "Linux x86_64 (amd64) 和 ARM64 (aarch64)。请按发行版选择 DEB、RPM 或 Arch Linux 安装包。运行需要 Vulkan 驱动和等宽字体，中文推荐 Noto Sans CJK。" \
+            "${packages[@]}" SHA256SUMS

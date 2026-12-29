@@ -1,0 +1,75 @@
+// Four header records followed by one or two grids of packed cells.
+@group(0) @binding(0) var<storage, read> cells: array<vec2u>;
+@group(0) @binding(1) var<storage, read> atlas: array<f32>;
+
+struct VertexOutput {
+    @builtin(position) position: vec4f,
+    @location(0) @interpolate(flat) origin: vec2u,
+}
+
+@vertex
+fn vertex(@builtin(vertex_index) i: u32, @builtin(instance_index) offset: u32) -> VertexOutput {
+    let triangle = array<vec2f, 3>(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
+    return VertexOutput(vec4f(triangle[i], 0, 1), vec2u(offset & 65535u, offset >> 16u));
+}
+
+fn rgb(n: u32) -> vec3f {
+    return vec3f((vec3u(n) >> vec3u(16, 8, 0)) & vec3u(255)) / 255.;
+}
+
+// Two true colours, four flag bits and the 12-bit atlas ID in 8 bytes.
+fn shade(cell: vec2u, local: vec2u) -> vec3f {
+    let slot = (cell.x >> 24u) | ((cell.y >> 16u) & 0xf00u);
+    let flags = cell.y >> 28u;
+    let x = local.x + (flags & 1u) * 10u;
+    var a = atlas[slot * 440u + local.y * 20u + x];
+    if (flags & 2u) != 0u && local.y == 19u { a = 1.; }
+    if (flags & 4u) != 0u { a = min(1., a * 1.45); }
+    if (flags & 8u) != 0u && local.y == 11u { a = 1.; }
+    return mix(rgb(cell.y), rgb(cell.x), a);
+}
+
+@fragment
+fn fragment(input: VertexOutput) -> @location(0) vec4f {
+    let pos = input.position.xy - vec2f(input.origin);
+    let header = cells[0];
+    let motion = cells[2];
+    let cursor = cells[3];
+    let p = vec2u(pos.xy) + vec2u(0u, motion.x);
+    let size = vec2u(10, 22);
+    let grid = p / size;
+    let local = p % size;
+    var color = rgb(cells[1].x);
+    if grid.x < header.x && u32(pos.y) < header.y * size.y {
+        let ring = (motion.y & 0x80000000u) != 0u;
+        let cached = (motion.y & 0x40000000u) != 0u;
+        let rows = header.y + select(0u, 1u, ring && !cached);
+        // A direct draw looks up the rotated physical row. The retained
+        // texture is already in that order, so only invert it for the cursor.
+        let head = motion.y & 65535u;
+        let shifted = grid.y + select(head, 0u, cached);
+        let row = select(shifted, shifted - rows, ring && shifted >= rows);
+        let logical = select(grid.y, select(row - head, row + rows - head, row < head), cached);
+
+        let index = 4u + row * header.x + grid.x;
+        let page_base = cells[1].y >> 1u;
+        let cell = cells[index + page_base];
+        color = shade(cell, local);
+        let fade = (motion.y >> 16u) & 16383u;
+        if fade != 0u {
+            let previous = cells[index + header.x * rows - page_base];
+            color = mix(color, shade(previous, local), f32(fade) / 16383.);
+        }
+
+        // Pixel coverage keeps subpixel cursor movement smooth and text sharp.
+        let d = vec2f(vec2u(p.x, logical * size.y + local.y)) - bitcast<vec2f>(cursor);
+        let coverage = clamp(min(d + 1., vec2f(2., 22.) - d), vec2f(0.), vec2f(1.));
+        if cursor.x != 0xffffffffu {
+            color = mix(color, rgb(cell.x), coverage.x * coverage.y);
+        }
+    }
+    if (cells[1].y & 1u) != 0u {
+        color = select(pow((color + .055) / 1.055, vec3f(2.4)), color / 12.92, color <= vec3f(.04045));
+    }
+    return vec4f(color, 1.);
+}

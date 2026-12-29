@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Apus
+GenericName=Terminal Emulator
+GenericName[zh_CN]=终端模拟器
+Exec=apus
+Icon=apus
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupWMClass=apus

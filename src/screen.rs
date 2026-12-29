@@ -1,0 +1,597 @@
+use crate::motion::Motion;
+use crate::theme::Theme;
+use crate::{CELL_HEIGHT, CELL_WIDTH, font::Fonts};
+use alacritty_terminal::index::Line;
+use alacritty_terminal::{
+    Term,
+    event::EventListener,
+    grid::Dimensions,
+    term::{
+        LineDamageBounds, TermDamage, TermMode,
+        cell::{Cell, Flags},
+    },
+    vte::ansi::{Color, CursorShape},
+};
+use std::{ops::Range, time::Instant};
+const PALETTE: [u32; 256] = {
+    let axis = [0, 95, 135, 175, 215, 255];
+    let mut palette = [0; 256];
+    let mut n = 16;
+    while n < 256 {
+        palette[n] = match n {
+            16..=231 => {
+                let i = n - 16;
+                axis[i / 36] << 16 | axis[i / 6 % 6] << 8 | axis[i % 6]
+            }
+            _ => (8 + (n as u32 - 232) * 10) * 0x010101,
+        };
+        n += 1;
+    }
+    palette
+};
+
+#[inline]
+fn rgb(c: Color, theme: &Theme) -> u32 {
+    match c {
+        Color::Spec(c) => u32::from_be_bytes([0, c.r, c.g, c.b]),
+        Color::Indexed(n @ 0..=15) => theme.ansi[n as usize],
+        Color::Indexed(n) => PALETTE[n as usize],
+        Color::Named(n) => match n as usize {
+            0..=15 => theme.ansi[n as usize],
+            16..=255 => PALETTE[n as usize],
+            257 => theme.bg,
+            _ => theme.fg,
+        },
+    }
+}
+
+pub type Word = [u32; 4];
+const META: usize = 2;
+
+// CPU cells contain Unicode scalars. Once mapped to a 12-bit atlas slot, both
+// 24-bit colours and all four style flags fit in a single 8-byte GPU cell.
+pub type Packed = [u32; 2];
+pub const HEADER: usize = 4;
+const _: () = assert!(crate::font::SLOTS <= 4096);
+
+fn pack_header([size, [skip, x, y, layout]]: [Word; META]) -> [Packed; HEADER] {
+    // Keep the animated cursor in its own word so a tick uploads only 8 bytes.
+    [
+        [size[0], size[1]],
+        [size[2], size[3]],
+        [skip, layout],
+        [x, y],
+    ]
+}
+
+#[inline]
+fn pack(slot: u32, [_, fg, bg, flags]: Word) -> Packed {
+    [fg | (slot << 24), bg | ((slot >> 8) << 24) | (flags << 28)]
+}
+
+#[inline]
+fn word(cell: &Cell, left: u32, theme: &Theme) -> Word {
+    let flags = cell.flags;
+    let (mut fg, mut bg) = (rgb(cell.fg, theme), rgb(cell.bg, theme));
+    if flags.is_empty() {
+        return [cell.c as u32, fg, bg, 0];
+    }
+    if flags.contains(Flags::INVERSE) {
+        std::mem::swap(&mut fg, &mut bg)
+    }
+    let spacer = flags.contains(Flags::WIDE_CHAR_SPACER);
+    let bits = u32::from(spacer)
+        | (u32::from(flags.intersects(Flags::ALL_UNDERLINES)) << 1)
+        | (u32::from(flags.contains(Flags::BOLD)) << 2)
+        | (u32::from(flags.contains(Flags::STRIKEOUT)) << 3);
+    let c = if spacer {
+        left
+    } else if flags.contains(Flags::HIDDEN) {
+        ' ' as u32
+    } else {
+        cell.c as u32
+    };
+    [c, fg, bg, bits]
+}
+
+#[derive(Default, Clone, Copy)]
+struct View {
+    cols: usize,
+    rows: usize,
+    offset: i32,
+    skip: u32,
+    cursor: Option<[f32; 2]>,
+}
+
+impl View {
+    fn sample<T: EventListener>(term: &Term<T>, motion: &mut Motion, now: Instant) -> Self {
+        let grid = term.grid();
+        let (offset, skip) = motion.viewport(grid.display_offset(), term.history_size(), now);
+        let vi = term.mode().contains(TermMode::VI);
+        let mut point = if vi {
+            term.vi_mode_cursor.point
+        } else {
+            grid.cursor.point
+        };
+        // A delete at the left edge can temporarily leave an orphan spacer in
+        // column zero. Align a wide cursor without subtracting past the margin.
+        if grid[point].flags.contains(Flags::WIDE_CHAR_SPACER) {
+            point.column.0 = point.column.0.saturating_sub(1);
+        }
+        let row = point.line.0 + offset;
+        let rows = term.screen_lines();
+        let visible = (vi || term.mode().contains(TermMode::SHOW_CURSOR))
+            && term.cursor_style().shape != CursorShape::Hidden
+            && (0..rows as i32 + i32::from(skip != 0)).contains(&row);
+        let [x, y] = motion.cursor(
+            visible.then_some((point.column.0 as i32, point.line.0)),
+            now,
+        );
+        Self {
+            cols: term.columns(),
+            rows,
+            offset,
+            skip,
+            cursor: visible.then_some([x, y + offset as f32 * CELL_HEIGHT as f32]),
+        }
+    }
+
+    fn cursor_bits(self) -> [u32; 2] {
+        self.cursor.map_or([u32::MAX, 0], |p| p.map(f32::to_bits))
+    }
+
+    fn visible_rows(self) -> usize {
+        self.rows + usize::from(self.skip != 0)
+    }
+}
+
+// Reference path also used to check the retained grid after arbitrary ANSI input.
+pub fn snapshot<T: EventListener>(term: &Term<T>, motion: &mut Motion, now: Instant) -> Vec<Word> {
+    let v = View::sample(term, motion, now);
+    let mut cells = Vec::with_capacity(META + v.cols * v.visible_rows());
+    let [x, y] = v.cursor_bits();
+    cells.push([v.cols as u32, v.rows as u32, motion.theme.bg, 0]);
+    cells.push([v.skip, x, y, 0]);
+    for row in 0..v.visible_rows() {
+        let mut left = 0;
+        for cell in &term.grid()[Line(row as i32 - v.offset)][..] {
+            let data = word(cell, left, motion.theme);
+            left = data[0];
+            cells.push(data);
+        }
+    }
+    if let Some(page) =
+        motion.page_frame(v.cols, v.visible_rows(), now, |prev| prev == &cells[META..])
+    {
+        cells[1][3] = page.fade;
+        cells.extend_from_slice(page.cells);
+    }
+    cells
+}
+
+fn glyph(fonts: &mut Fonts, data: Word) -> Packed {
+    pack(fonts.glyph(char::from_u32(data[0]).unwrap_or('�')), data)
+}
+
+fn pack_cells(fonts: &mut Fonts, raw: &[Word], out: &mut [Packed]) {
+    debug_assert_eq!(raw.len(), out.len());
+    #[cfg(target_arch = "x86_64")]
+    if raw.len() >= 32 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime feature check above.
+        return unsafe { pack_runs(fonts, raw, out) };
+    }
+    for (dst, &data) in out.iter_mut().zip(raw) {
+        *dst = glyph(fonts, data);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_runs(fonts: &mut Fonts, raw: &[Word], out: &mut [Packed]) {
+    use std::arch::x86_64::*;
+    let mut i = 0;
+    for block in raw.as_chunks::<8>().0 {
+        // SAFETY: each pair of 16-byte words fits in this eight-word block.
+        let uniform = unsafe {
+            let ptr = block.as_ptr().cast::<__m256i>();
+            let first = _mm256_broadcastsi128_si256(_mm_loadu_si128(ptr.cast()));
+            let mut diff = _mm256_setzero_si256();
+            for j in 0..4 {
+                diff = _mm256_or_si256(
+                    diff,
+                    _mm256_xor_si256(first, _mm256_loadu_si256(ptr.add(j))),
+                );
+            }
+            _mm256_testz_si256(diff, diff) != 0
+        };
+        let dst = &mut out[i..i + 8];
+        if uniform {
+            dst.fill(glyph(fonts, block[0]));
+        } else {
+            for (d, &w) in dst.iter_mut().zip(block) {
+                *d = glyph(fonts, w);
+            }
+        }
+        i += 8;
+    }
+    for (d, &w) in out[i..].iter_mut().zip(&raw[i..]) {
+        *d = glyph(fonts, w);
+    }
+}
+
+pub fn prepare_full(fonts: &mut Fonts, raw: &[Word], cells: &mut Vec<Packed>) {
+    fonts.begin(&raw[META..], raw.len() - META);
+    cells.clear();
+    cells.extend(pack_header([raw[0], raw[1]]));
+    let source = &raw[META..];
+    if source.len() >= 128 {
+        fonts.preload(source.iter());
+    }
+    cells.resize(HEADER + source.len(), [0; 2]);
+    pack_cells(fonts, source, &mut cells[HEADER..]);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The CPU character mirror, packed GPU grid and retained pixels use the same ring
+/// of physical rows. One extra row covers both edges of a fractional scroll.
+#[derive(Default)]
+pub struct Screen {
+    theme: &'static Theme,
+    view: View,
+    head: usize,
+    // GPU pages alternate between offsets 0 and one physical grid. The CPU
+    // mirror always keeps the current page first.
+    active: usize,
+    row_ids: Vec<usize>,
+    scratch: Vec<Word>,
+    raw: Vec<Word>,
+    fade: u32,
+    bounds: Vec<LineDamageBounds>,
+    // Dirty ranges in raw, without the two metadata words.
+    spans: Vec<Range<usize>>,
+    pub rects: Vec<Rect>,
+    changed: usize,
+    pub reset: bool,
+}
+
+impl Screen {
+    pub fn capture<T: EventListener>(
+        &mut self,
+        term: &mut Term<T>,
+        motion: &mut Motion,
+        now: Instant,
+    ) {
+        self.bounds.clear();
+        self.spans.clear();
+        self.rects.clear();
+        self.changed = 0;
+        let old_head = self.head;
+        let next = View::sample(term, motion, now);
+        let rows = next.rows;
+        let cols = next.cols;
+        self.reset = !std::ptr::eq(self.theme, motion.theme)
+            || (cols, rows) != (self.view.cols, self.view.rows);
+        self.theme = motion.theme;
+        self.collect_damage(term, next);
+        // Navigation can arrive while PTY output is still pending. Only reuse
+        // the GPU page if the saved snapshot matches the last submitted grid.
+        let resident = !self.reset
+            && self.head == old_head
+            && motion.pending_page().is_some_and(|p| self.matches(p, next));
+        self.refresh_rows(term, next);
+        if !self.reset && (self.view.cursor != next.cursor || old_head != self.head) {
+            self.cursor_damage(self.view, old_head);
+            self.cursor_damage(next, self.head);
+        }
+        self.update_page(motion, now, next, old_head, resident);
+        self.view = next;
+    }
+
+    fn collect_damage<T: EventListener>(&mut self, term: &mut Term<T>, next: View) {
+        let (rows, cols) = (next.rows, next.cols);
+        let mut scan = self.reset
+            || next.offset != self.view.offset
+            || next.offset != term.grid().display_offset() as i32;
+        match term.damage() {
+            TermDamage::Full => scan = true,
+            TermDamage::Partial(lines) if !scan => self.bounds.extend(lines),
+            _ => {}
+        }
+        term.reset_damage();
+        if scan {
+            // Alacritty rotates whole rows on scroll, even when history is full.
+            // An allocation address is only a rotation hint: compare every cell
+            // below, so a stale/recycled address cannot suppress a change.
+            let row_id = |i: usize| {
+                term.grid()[Line(i as i32 - next.offset)][..]
+                    .as_ptr()
+                    .addr()
+            };
+            if self.reset {
+                self.head = 0;
+                self.raw.clear();
+                self.raw.resize((rows + 1) * cols, [0; 4]);
+                self.scratch.resize(cols, [0; 4]);
+            } else {
+                // Try the edges too: one wakeup can scroll more than half a page.
+                for new in [rows / 2, 0, rows - 1] {
+                    let id = row_id(new);
+                    if let Some(old) = self.row_ids.iter().position(|&prev| prev == id) {
+                        self.head = (self.head + old + rows + 1 - new) % (rows + 1);
+                        break;
+                    }
+                }
+            }
+            self.row_ids.clear();
+            self.row_ids.extend((0..rows).map(row_id));
+            self.bounds
+                .extend((0..rows).map(|i| LineDamageBounds::new(i, 0, cols - 1)));
+        }
+        // The damage iterator clips this row to the integer viewport.
+        if next.skip != 0 {
+            self.bounds.push(LineDamageBounds::new(rows, 0, cols - 1));
+        }
+    }
+
+    fn refresh_rows<T>(&mut self, term: &Term<T>, next: View) {
+        let (rows, cols) = (next.rows, next.cols);
+        for b in &self.bounds {
+            let source = &term.grid()[Line(b.line as i32 - next.offset)][..];
+            let base = ((b.line + self.head) % (rows + 1)) * cols;
+            // Overwriting either half of a double-width glyph can clear its neighbour.
+            let start = b.left.saturating_sub(1).min(cols);
+            // Wrapping on the last row below a restricted scroll region can
+            // move the cursor to column zero on that same line. Its damage hint
+            // then omits the suffix written just before wrapping.
+            let end = if b.line + 1 == rows && b.left == 0 {
+                cols
+            } else {
+                (b.right + 2).min(cols)
+            };
+            let mut left = if start > 0 {
+                self.raw[base + start - 1][0]
+            } else {
+                0
+            };
+            let fresh = &mut self.scratch[start..end];
+            for (cell, out) in source[start..end].iter().zip(fresh.iter_mut()) {
+                *out = word(cell, left, self.theme);
+                left = out[0];
+            }
+            let old = &mut self.raw[base + start..base + end];
+            if old != fresh {
+                let mut first = start;
+                let mut last = end;
+                while old[first - start] == fresh[first - start] {
+                    first += 1
+                }
+                while old[last - start - 1] == fresh[last - start - 1] {
+                    last -= 1
+                }
+                old[first - start..last - start]
+                    .copy_from_slice(&fresh[first - start..last - start]);
+                self.changed += last - first;
+                self.spans.push(base + first..base + last);
+                let rect = Rect {
+                    x: first as u32 * CELL_WIDTH,
+                    y: (base / cols) as u32 * CELL_HEIGHT,
+                    width: (last - first) as u32 * CELL_WIDTH,
+                    height: CELL_HEIGHT,
+                };
+                if let Some(last) = self.rects.last_mut()
+                    && last.x == rect.x
+                    && last.width == rect.width
+                    && last.y + last.height == rect.y
+                {
+                    last.height += rect.height;
+                } else {
+                    self.rects.push(rect);
+                }
+            }
+        }
+    }
+
+    // Round outward to cover fractional edges. A moving cursor may straddle
+    // the physical seam of the ring even though it is contiguous on screen.
+    fn cursor_damage(&mut self, view: View, head: usize) {
+        let Some([x, y]) = view.cursor else { return };
+        let ring = (view.rows as u32 + 1) * CELL_HEIGHT;
+        if y >= ring as f32 {
+            return;
+        }
+        let top = (y as u32 + head as u32 * CELL_HEIGHT) % ring;
+        let height = (CELL_HEIGHT + u32::from(y.fract() != 0.)).min(ring - y as u32);
+        let rect = Rect {
+            x: x as u32,
+            y: top,
+            width: 2 + u32::from(x.fract() != 0.),
+            height: height.min(ring - top),
+        };
+        self.rects.push(rect);
+        if rect.height < height {
+            self.rects.push(Rect {
+                y: 0,
+                height: height - rect.height,
+                ..rect
+            });
+        }
+    }
+
+    fn matches(&self, cells: &[Word], view: View) -> bool {
+        let cols = view.cols;
+        cells.len() == cols * view.visible_rows()
+            && cells.chunks_exact(cols).enumerate().all(|(i, line)| {
+                let start = (i + self.head) % (view.rows + 1) * cols;
+                line == &self.raw[start..start + cols]
+            })
+    }
+
+    fn update_page(
+        &mut self,
+        motion: &mut Motion,
+        now: Instant,
+        next: View,
+        old_head: usize,
+        resident: bool,
+    ) {
+        let (rows, cols) = (next.rows, next.cols);
+        // A page fade changes every pixel, but its previous grid is immutable.
+        let count = (rows + 1) * cols;
+        let base = |i: usize| (i + self.head) % (rows + 1) * cols;
+        let page = motion.page_frame(cols, next.visible_rows(), now, |prev| {
+            self.matches(prev, next)
+        });
+        if let Some(page) = page {
+            if page.first || old_head != self.head || self.raw.len() != 2 * count {
+                self.raw.resize(count * 2, [0; 4]);
+                for (i, line) in page.cells.chunks_exact(cols).enumerate() {
+                    let dst = count + base(i);
+                    self.raw[dst..dst + cols].copy_from_slice(line);
+                }
+                if page.first && resident {
+                    // Keep the previous page exactly where it is. Only the new
+                    // page needs slot resolution and a host upload.
+                    self.active = count - self.active;
+                    self.spans.clear();
+                    self.spans.push(0..count);
+                    self.changed = count;
+                } else {
+                    self.spans.push(count..2 * count);
+                    self.changed += count;
+                }
+            }
+            self.fade = page.fade;
+        } else {
+            self.fade = 0;
+            self.raw.truncate(count);
+        }
+    }
+
+    pub fn prepare(&mut self, fonts: &mut Fonts, cells: &mut Vec<Packed>) {
+        // Atlas rollover invalidates all previous slot numbers, including clean rows.
+        let updates = if self.reset {
+            self.raw.len()
+        } else {
+            self.changed
+        };
+        self.reset |= fonts.begin(&self.raw, updates);
+        if self.reset {
+            self.active = 0;
+            self.spans.clear();
+            self.spans.push(0..self.raw.len());
+        }
+        let count = (self.view.rows + 1) * self.view.cols;
+        cells.resize(HEADER + self.raw.len().max(self.active + count), [0; 2]);
+        if self.reset || updates >= 128 {
+            fonts.preload(
+                self.spans
+                    .iter()
+                    .flat_map(|span| self.raw[span.clone()].iter()),
+            );
+        }
+        for span in &mut self.spans {
+            let source = &self.raw[span.clone()];
+            if self.active != 0 {
+                let start = if span.start < count {
+                    span.start + count
+                } else {
+                    span.start - count
+                };
+                *span = start..start + source.len();
+            }
+            pack_cells(
+                fonts,
+                source,
+                &mut cells[HEADER + span.start..HEADER + span.end],
+            );
+        }
+    }
+
+    pub fn header(&self, cached: bool, srgb: bool) -> [Packed; HEADER] {
+        let [x, y] = self.view.cursor_bits();
+        let skip = if cached { 0 } else { self.view.skip };
+        let head = self.head as u32;
+        pack_header([
+            [
+                self.view.cols as u32,
+                self.view.rows as u32 + u32::from(cached),
+                self.theme.bg,
+                (self.active as u32) << 1 | u32::from(srgb),
+            ],
+            // Low 16 bits hold the ring head, then 14 bits of opacity and two layout flags.
+            [
+                skip,
+                x,
+                y,
+                head | self.fade | (u32::from(cached) << 30) | (1 << 31),
+            ],
+        ])
+    }
+
+    pub fn dense(&self) -> bool {
+        self.changed * 2 >= self.view.cols * self.view.rows
+    }
+
+    pub fn fading(&self) -> bool {
+        self.fade != 0
+    }
+
+    pub fn top(&self) -> u32 {
+        self.head as u32 * CELL_HEIGHT + self.view.skip
+    }
+    pub fn height(&self) -> u32 {
+        self.view.rows as u32 * CELL_HEIGHT
+    }
+
+    /// Sort by physical row and merge adjacent writes, including across line ends.
+    pub fn writes(&mut self) -> impl Iterator<Item = Range<usize>> + '_ {
+        self.spans.sort_unstable_by_key(|r| r.start);
+        let mut spans = self.spans.iter().peekable();
+        std::iter::from_fn(move || {
+            let mut range = spans.next()?.clone();
+            while spans.peek().is_some_and(|s| s.start <= range.end + 4) {
+                range.end = spans.next().unwrap().end;
+            }
+            Some(HEADER + range.start..HEADER + range.end)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[test]
+#[ignore = "requires fontconfig and CJK fonts"]
+fn batch_matches_scalar_in_first_use_order() {
+    let mut raw = vec![[0x4e00, 0x123456, 0xabcdef, 3]; 32];
+    // A change in any lane, including just the style, must break a run.
+    for lane in 0..8 {
+        let mut block = [[65, 1, 2, 0]; 8];
+        block[lane][lane % 4] += 1;
+        raw.extend(block);
+    }
+    for c in 0x4e00..0x4f40 {
+        raw.extend([[c, 42, 0, 0], [c, 42, 0, 1]]);
+    }
+    raw.extend([[0x10ffff, 0, 0, 0], [0xfffd, 1, 0, 0], [32, 0, 0, 0]]);
+    let mut serial = Fonts::new();
+    let mut batch = Fonts::new();
+    for _ in 0..2 {
+        serial.begin(&raw, raw.len());
+        batch.begin(&raw, raw.len());
+        let expected: Vec<_> = raw.iter().map(|&w| glyph(&mut serial, w)).collect();
+        batch.preload(raw.iter());
+        let mut actual = vec![[0; 2]; raw.len()];
+        pack_cells(&mut batch, &raw, &mut actual);
+        assert_eq!(actual, expected);
+        assert_eq!(batch.jobs, serial.jobs);
+        assert_eq!(batch.edges, serial.edges);
+    }
+}
