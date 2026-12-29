@@ -26,6 +26,13 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Select stable Rust
+        run: rustup default stable
+      - name: Cache Cargo dependencies and compiled crates
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: linux-${{ matrix.arch }}-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install nFPM
         run: |
           test "$(dpkg --print-architecture)" = "${{ matrix.arch }}"
@@ -34,7 +41,6 @@ jobs:
           sudo dpkg -i nfpm.deb
       - name: Build and test
         run: |
-          rustup default stable
           cargo build --release --locked
           cargo test --release --locked
       - name: Package
