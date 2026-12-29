@@ -1,11 +1,75 @@
 use rayon::prelude::*;
-use std::{collections::HashMap, collections::HashSet, process::Command, sync::OnceLock};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::Read,
+    os::unix::fs::MetadataExt,
+    process::Command,
+    sync::{Arc, OnceLock},
+};
 use ttf_parser::{Face, OutlineBuilder};
 
 pub const SLOTS: usize = 4096;
-type Faces = Vec<(Vec<u8>, u32)>;
+// Retain scratch space for ordinary frames, not a whole screen of new CJK glyphs.
+pub const EDGE_CACHE_BYTES: usize = 512 * 1024;
+
+enum FontData {
+    Mapped(memmap2::Mmap),
+    Owned(Vec<u8>),
+}
+
+impl FontData {
+    fn load(path: &str) -> Option<Self> {
+        let mut file = File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        // Only trust package-managed, root-owned system fonts. User fonts
+        // may be edited in place, so always snapshot those into owned bytes.
+        if std::path::Path::new(path).starts_with("/usr/share/fonts")
+            && meta.is_file() && meta.uid() == 0 && meta.mode() & 0o022 == 0
+            // SAFETY: system font files must be replaced by rename/unlink,
+            // never rewritten or truncated in place while in use.
+            && let Ok(map) = unsafe { memmap2::MmapOptions::new().map_copy_read_only(&file) }
+        {
+            return Some(Self::Mapped(map));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        Some(Self::Owned(bytes))
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Mapped(map) => map,
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
+#[derive(Default)]
+struct FontFile {
+    bytes: OnceLock<Option<FontData>>,
+}
+
+struct FontSource {
+    path: String,
+    file: Arc<FontFile>,
+    index: u32,
+    parsed: OnceLock<Option<Face<'static>>>,
+}
+
+impl FontSource {
+    fn face(&'static self) -> Option<&'static Face<'static>> {
+        self.parsed
+            .get_or_init(|| {
+                let bytes = self.file.bytes.get_or_init(|| FontData::load(&self.path));
+                Face::parse(bytes.as_ref()?.bytes(), self.index).ok()
+            })
+            .as_ref()
+    }
+}
+
 pub struct Fonts {
-    faces: &'static [Face<'static>],
+    faces: &'static [FontSource],
     cache: HashMap<char, u32>,
     ascii: [u32; 128],
     pub jobs: Vec<[u32; 4]>,
@@ -14,10 +78,11 @@ pub struct Fonts {
 
 impl Fonts {
     pub fn new() -> Self {
-        // Pane renderers share immutable font files, but own separate GPU atlases.
-        static FACES: std::sync::OnceLock<Faces> = std::sync::OnceLock::new();
+        // A TTC can supply multiple fallback faces. Read it once, on first use.
+        static FACES: OnceLock<Vec<FontSource>> = OnceLock::new();
         let faces = FACES.get_or_init(|| {
             let mut faces = Vec::new();
+            let mut files = HashMap::<String, Arc<FontFile>>::new();
             for pattern in [
                 "monospace",
                 "monospace:lang=zh-cn:charset=4e2d",
@@ -33,23 +98,19 @@ impl Fonts {
                 let Some((idx, path)) = name.split_once(' ') else {
                     continue;
                 };
-                let idx = idx.parse().unwrap_or(0);
-                if let Ok(bytes) = std::fs::read(path)
-                    && Face::parse(&bytes, idx).is_ok()
-                {
-                    faces.push((bytes, idx))
-                }
+                faces.push(FontSource {
+                    path: path.to_owned(),
+                    file: files.entry(path.to_owned()).or_default().clone(),
+                    index: idx.parse().unwrap_or(0),
+                    parsed: OnceLock::new(),
+                });
             }
-            assert!(!faces.is_empty(), "Install fontconfig and a monospace font");
             faces
         });
-        static PARSED: OnceLock<Vec<Face<'static>>> = OnceLock::new();
-        let faces = PARSED.get_or_init(|| {
-            faces
-                .iter()
-                .map(|(bytes, index)| Face::parse(bytes, *index).unwrap())
-                .collect()
-        });
+        assert!(
+            faces.iter().any(|source| source.face().is_some()),
+            "Install fontconfig and a monospace font"
+        );
         Self {
             faces,
             cache: HashMap::new(),
@@ -75,6 +136,9 @@ impl Fonts {
         }
         self.jobs.clear();
         self.edges.clear();
+        if self.edges.capacity() * size_of::<[f32; 4]>() > EDGE_CACHE_BYTES {
+            self.edges = Vec::new();
+        }
         reset
     }
     #[inline]
@@ -102,8 +166,8 @@ impl Fonts {
         self.commit(c, start)
     }
 
-    fn outline(faces: &[Face<'_>], c: char, edges: &mut Vec<[f32; 4]>) {
-        for face in faces {
+    fn outline(faces: &'static [FontSource], c: char, edges: &mut Vec<[f32; 4]>) {
+        for face in faces.iter().filter_map(FontSource::face) {
             let Some(g) = face.glyph_index(c) else {
                 continue;
             };

@@ -292,6 +292,14 @@ impl Frame {
     fn bar(&self) -> Bar {
         Bar::new(&self.tabs, self.size.width)
     }
+    fn close_target(&self, p: Point) -> Option<Id> {
+        if p.x < 0. || p.y < 0. || p.y >= CELL_HEIGHT as f64 {
+            return None;
+        }
+        self.bar()
+            .close_hit(p.x as u32)
+            .map(|i| self.tabs.list[i].focus)
+    }
     fn pane(&self, p: Point) -> Option<Pane> {
         self.panes.iter().copied().find(|pane| {
             let r = pane.body;
@@ -415,6 +423,7 @@ struct Drag {
     item: Item,
     start: Point,
     moved: bool,
+    close_button: bool,
 }
 #[derive(Clone, Copy)]
 enum Destination {
@@ -475,13 +484,14 @@ impl App {
             f.sync(&mut self.sessions)
         }
     }
-    fn close(&mut self, el: &ActiveEventLoop, id: Id) {
+    fn close(&mut self, el: &ActiveEventLoop, item: Item) {
         self.cancel();
-        let Some(s) = self.sessions.remove(&id) else {
+        let Some(s) = self.sessions.get(&item.id()) else {
             return;
         };
         let wid = s.window.id();
-        self.frames.get_mut(&wid).unwrap().tabs.take(Item::Pane(id));
+        let removed = self.frames.get_mut(&wid).unwrap().tabs.take(item);
+        self.sessions.retain(|id, _| !removed.root.contains(*id));
         self.refresh(el, wid);
     }
     fn destination(&self, d: Drag, p: Point) -> Destination {
@@ -602,13 +612,19 @@ impl App {
             item,
             start: p,
             moved: false,
+            close_button: f.close_target(p).is_some(),
         });
         true
     }
     fn release(&mut self, el: &ActiveEventLoop) {
         let d = self.drag.unwrap();
         self.cancel();
-        if d.moved {
+        if d.close_button {
+            let f = &self.frames[&d.source];
+            if f.close_target(f.cursor) == Some(d.item.id()) {
+                self.close(el, d.item);
+            }
+        } else if d.moved {
             let dest = self.destination(d, self.frames[&d.source].cursor);
             self.transfer(el, d, dest)
         } else {
@@ -667,7 +683,7 @@ impl App {
                 }
                 KeyCode::KeyW if f.mods.shift_key() => {
                     if !event.repeat {
-                        self.close(el, id)
+                        self.close(el, Item::Pane(id))
                     }
                     return;
                 }
@@ -690,6 +706,7 @@ impl App {
                             item: Item::Pane(id),
                             start: Default::default(),
                             moved: true,
+                            close_button: false,
                         },
                         Destination::Inside(target, place),
                     );
@@ -716,7 +733,7 @@ impl ApplicationHandler<(Id, Event)> for App {
         };
         let f = &self.frames[&s.window.id()];
         match event {
-            Event::Exit => self.close(el, id),
+            Event::Exit => self.close(el, Item::Pane(id)),
             Event::Wakeup => {
                 if f.tabs.current().root.contains(id) {
                     f.window.request_redraw()
@@ -788,7 +805,7 @@ impl ApplicationHandler<(Id, Event)> for App {
                     return;
                 }
                 if let Some(d) = &mut self.drag {
-                    if d.source != wid {
+                    if d.source != wid || d.close_button {
                         return;
                     }
                     if !d.moved && (position.x - d.start.x).hypot(position.y - d.start.y) >= 5. {

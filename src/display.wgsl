@@ -1,6 +1,7 @@
 // Four header records followed by one or two grids of packed cells.
 @group(0) @binding(0) var<storage, read> cells: array<vec2u>;
-@group(0) @binding(1) var<storage, read> atlas: array<f32>;
+@group(0) @binding(1) var<storage, read> atlas: array<u32>;
+override naive_atlas: bool = false;
 
 struct VertexOutput {
     @builtin(position) position: vec4f,
@@ -22,7 +23,14 @@ fn shade(cell: vec2u, local: vec2u) -> vec3f {
     let slot = (cell.x >> 24u) | ((cell.y >> 16u) & 0xf00u);
     let flags = cell.y >> 28u;
     let x = local.x + (flags & 1u) * 10u;
-    var a = atlas[slot * 440u + local.y * 20u + x];
+    let pixel = slot * 440u + local.y * 20u + x;
+    var a: f32;
+    if naive_atlas {
+        a = bitcast<f32>(atlas[pixel]);
+    } else {
+        let samples = (atlas[pixel / 4u] >> ((pixel % 4u) * 8u)) & 255u;
+        a = f32(samples) * .0625;
+    }
     if (flags & 2u) != 0u && local.y == 19u { a = 1.; }
     if (flags & 4u) != 0u { a = min(1., a * 1.45); }
     if (flags & 8u) != 0u && local.y == 11u { a = 1.; }

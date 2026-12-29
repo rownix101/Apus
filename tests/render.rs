@@ -178,6 +178,8 @@ fn gpu_decodes_high_atlas_slots_and_true_colour() {
     let render = |fill: bool| {
         let mut c = Compare::new();
         c.step(Resize(800, 220));
+        // The final frame must reuse this slot even after growing the atlas.
+        c.step(Data("A"));
         if fill {
             let chars = (0..360)
                 .map(|i| char::from_u32(0x5000 + i).unwrap())
@@ -185,7 +187,7 @@ fn gpu_decodes_high_atlas_slots_and_true_colour() {
             assert!(c.step(Data(&chars)).glyphs > 255);
         }
         c.step(Data(
-            "\x1b[?25l\x1b[2J\x1b[H\x1b[1;4;9;38;2;255;1;128;48;2;128;254;255m中",
+            "\x1b[?25l\x1b[2J\x1b[H\x1b[1;4;9;38;2;255;1;128;48;2;128;254;255m中A",
         ));
         let pitch = (c.size.width * 4).next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT) as usize;
         let pixel = |x: usize, y: usize| {

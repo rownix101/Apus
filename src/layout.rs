@@ -349,6 +349,21 @@ mod tests {
     }
 
     #[test]
+    fn closing_split_tab_preserves_background_focus_and_handles_last_tab() {
+        let mut t = tabs(5);
+        t.relocate(Item::Tab(2), Place::Split(1, Right));
+        t.relocate(Item::Tab(3), Place::Split(2, Bottom));
+        t.focus(4);
+        let removed = t.take(Item::Tab(3));
+        assert!((1..=3).all(|id| removed.root.contains(id) && t.index(id).is_none()));
+        assert_eq!(t.current().focus, 4);
+        t.take(Item::Tab(4));
+        assert_eq!(t.current().focus, 5);
+        t.take(Item::Tab(5));
+        assert!(t.list.is_empty());
+    }
+
+    #[test]
     fn geometry_reserves_headers_and_uses_local_edges() {
         let mut t = tabs(3);
         t.relocate(Item::Tab(2), Place::Split(1, Right));

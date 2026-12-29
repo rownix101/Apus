@@ -48,6 +48,7 @@ cargo run --locked -- /bin/bash --noprofile --norc
 
 点击标签栏的 `+` 或按 `Ctrl+Shift+T` 新建 shell。启动参数指定的程序只在首个标签运行。`Ctrl+Tab` 和 `Ctrl+Shift+Tab` 前后切换，点击窗格切换输入焦点，`Ctrl+Shift+W` 关闭当前窗格。
 
+- **关闭标签**　点击标签右侧的 `×` 会结束该标签中的所有终端，包括分屏。关闭后台标签不切换当前页。关闭窗口中的最后一个标签时，窗口自动关闭。
 - **分屏**　按住另一个标签直接拖进当前终端，靠近左、右、上、下任一边松开。拖动时标题栏提示分屏方向。可以继续往已有窗格中拖入标签，形成嵌套分屏。
 - **还原与排序**　拖住窗格顶部的 `::` 标题栏，放回标签栏即可还原为独立标签。沿标签栏拖动标签可以排序。按 `Esc` 取消拖动。
 - **拆窗与合并**　把标签或窗格标题拖到所有 Apus 窗口外，松开后会新建窗口。拖回同一进程的另一个窗口时，放到标签栏会加入为标签，放到内容区会分屏。拖动顶部标签会带走整组分屏，拖动窗格标题只移动该终端。移走最后一个标签后空窗口自动关闭。
@@ -102,6 +103,6 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 
 ## 发布
 
-GitHub Actions 在 Ubuntu 26.04 的 x86_64 和 ARM64 原生 runner 上运行构建、测试和打包。提交到 main、创建 PR 或手动运行时，可从工作流下载构建产物。推送与 Cargo.toml 版本一致的标签（如 `v0.1.0`）后，两个架构都成功才会发布 GitHub Release。
+GitHub Actions 在 Ubuntu 26.04 的 x86_64 和 ARM64 原生 runner 上运行构建、测试和打包。提交到 main、创建 PR 或手动运行时，可从工作流下载构建产物。推送与 Cargo.toml 版本一致的标签（如 `v0.1.1`）后，两个架构都成功才会发布 GitHub Release。
 
 本地打包需要 Python 3.11+ 和 nFPM 2.49.2。运行 `cargo build --release --locked && packaging/build.sh`，当前架构的安装包会写入 `dist/`。

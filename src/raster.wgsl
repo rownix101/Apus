@@ -1,13 +1,13 @@
 @group(0) @binding(0) var<storage,read> jobs: array<vec4u>;
 @group(0) @binding(1) var<storage,read> edges: array<vec4f>;
-@group(0) @binding(2) var<storage,read_write> atlas: array<f32>;
+@group(0) @binding(2) var<storage,read_write> atlas: array<u32>;
 
 // One workgroup per glyph scanline. Only edges crossing this pixel row
 // can contribute to the winding number at any of its four sample heights.
 const CAP: u32 = 128u;
 var<workgroup> selected: array<vec4f, CAP>;
 var<workgroup> count: atomic<u32>;
-var<workgroup> coverage: array<f32, 80>;
+var<workgroup> coverage: array<u32, 80>;
 
 @compute @workgroup_size(20,4)
 fn raster(@builtin(workgroup_id) group: vec3u,
@@ -37,10 +37,16 @@ fn raster(@builtin(workgroup_id) group: vec3u,
             winding+=select(vec4i(0),vec4i(select(-1,1,e.w>e.y)),xs<vec4f(x));
         }
     }
-    coverage[lane] = dot(select(vec4f(0),vec4f(1),winding!=vec4i(0)),vec4f(.0625));
+    coverage[lane] = dot(select(vec4u(0),vec4u(1),winding!=vec4i(0)),vec4u(1));
     workgroupBarrier();
-    if p.y == 0u {
-        atlas[job.x*440u+group.y*20u+p.x] =
-            coverage[p.x] + coverage[p.x+20u] + coverage[p.x+40u] + coverage[p.x+60u];
+    // Each pixel has 0..16 covered samples. Pack four exact counts per word.
+    if lane < 5u {
+        var packed = 0u;
+        for (var i = 0u; i < 4u; i++) {
+            let x = lane * 4u + i;
+            let samples = coverage[x] + coverage[x+20u] + coverage[x+40u] + coverage[x+60u];
+            packed |= samples << (i * 8u);
+        }
+        atlas[job.x*110u + group.y*5u + lane] = packed;
     }
 }

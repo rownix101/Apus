@@ -22,6 +22,14 @@ impl Bar {
     pub fn hit(&self, x: u32) -> usize {
         self.start + (x / (self.width * W)) as usize
     }
+    fn close_width(&self) -> u32 {
+        self.width.saturating_sub(3).min(3)
+    }
+    pub fn close_hit(&self, x: u32) -> Option<usize> {
+        let col = x / W;
+        (col < self.plus() && col % self.width >= self.width - self.close_width())
+            .then(|| self.hit(x))
+    }
     pub fn insertion(&self, x: u32) -> usize {
         self.hit(x + self.width * W / 2)
             .min(self.start + self.count)
@@ -106,16 +114,19 @@ impl Labels {
                 (fg, bg)
             };
             let num = format!(" {} ", i + 1);
-            let n = (num.len() as u32).min(bar.width);
+            let content = bar.width - bar.close_width();
+            let n = (num.len() as u32).min(content);
             labels.label(x, 0, n, badge, &num);
             let prefix = if tab.split() { " = " } else { " " };
             labels.label(
                 x + n,
                 0,
-                bar.width - n,
+                content - n,
                 (fg, bg),
                 &format!("{prefix}{}", title(id)),
             );
+            let close = if bar.close_width() == 3 { " × " } else { "×" };
+            labels.label(x + content, 0, bar.close_width(), (fg, bg), close);
         }
         let plus = bar.plus();
         labels.label(
@@ -244,6 +255,31 @@ impl Labels {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn close_targets_match_visible_buttons() {
+        let tabs = Tabs {
+            list: (1..=10).map(Tab::single).collect(),
+            active: 9,
+        };
+        for width in [1, 4, 5, 15, 48, 240].map(|cols| cols * W) {
+            let bar = Bar::new(&tabs, width);
+            let labels = Labels::build(&tabs, width, &[], None, Default::default(), None, |_| {
+                "中文".repeat(20)
+            });
+            for i in 0..bar.count as u32 {
+                let start = i * bar.width;
+                assert_eq!(bar.close_hit(start * W), None);
+                if bar.width > 3 {
+                    let col = start + bar.width - bar.close_width();
+                    assert_eq!(bar.close_hit(col * W - 1), None);
+                    let icon = col + u32::from(bar.close_width() == 3);
+                    assert_eq!(labels.cells[icon as usize][0], '×' as u32);
+                    assert_eq!(bar.close_hit(icon * W), Some(bar.start + i as usize));
+                }
+            }
+            assert_eq!(bar.close_hit(bar.plus() * W), None);
+        }
+    }
     #[test]
     fn overflow_keeps_active_tab_visible() {
         for active in 0..30 {

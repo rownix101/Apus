@@ -1,4 +1,4 @@
-use crate::font::{Fonts, SLOTS};
+use crate::font::{EDGE_CACHE_BYTES, Fonts, SLOTS};
 use crate::screen::{self, HEADER, Packed};
 use crate::{UploadMode, upload::Uploads};
 use alacritty_terminal::{Term, event::EventListener};
@@ -29,6 +29,25 @@ pub enum Mode {
     NaiveRaster,
     #[cfg(feature = "bench-ab")]
     Unbatched,
+}
+
+// The benchmark reference shader stores f32 instead of packed sample counts.
+fn glyph_bytes(mode: Mode) -> u64 {
+    match mode {
+        #[cfg(feature = "bench-ab")]
+        Mode::NaiveRaster => 20 * 22 * 4,
+        _ => 20 * 22,
+    }
+}
+const INITIAL_SLOTS: usize = 128;
+
+fn glyph_atlas(device: &Device, slots: usize, mode: Mode) -> Buffer {
+    device.create_buffer(&BufferDescriptor {
+        label: Some("glyph atlas"),
+        size: slots as u64 * glyph_bytes(mode),
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 pub struct Renderer {
@@ -70,12 +89,7 @@ impl Renderer {
         mode: Mode,
         upload: UploadMode,
     ) -> Self {
-        let atlas = device.create_buffer(&BufferDescriptor {
-            label: Some("glyph atlas"),
-            size: (SLOTS * 440 * 4) as u64,
-            usage: BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
+        let atlas = glyph_atlas(device, INITIAL_SLOTS, mode);
         #[cfg(feature = "bench-ab")]
         let (compute, dispatch, scatter_threshold) = match mode {
             Mode::NaiveRaster => (
@@ -102,7 +116,13 @@ impl Renderer {
                 module: &shader,
                 entry_point: None,
                 targets: &[Some(format.into())],
-                compilation_options: Default::default(),
+                compilation_options: PipelineCompilationOptions {
+                    constants: &[(
+                        "naive_atlas",
+                        if glyph_bytes(mode) == 440 { 0. } else { 1. },
+                    )],
+                    ..Default::default()
+                },
             }),
             primitive: Default::default(),
             depth_stencil: None,
@@ -172,6 +192,33 @@ impl Renderer {
         self.encode_frame(encoder, target, Paint::Pane(area))
     }
 
+    fn grow_atlas(&mut self, encoder: &mut CommandEncoder) {
+        // Jobs are appended in slot order. Slot zero is reserved for blanks.
+        let Some(&[last, ..]) = self.fonts.jobs.last() else {
+            return;
+        };
+        let needed = last as usize + 1;
+        if needed as u64 * glyph_bytes(self.mode) <= self.atlas.size() {
+            return;
+        }
+        let next = glyph_atlas(
+            &self.device,
+            needed.next_power_of_two().min(SLOTS),
+            self.mode,
+        );
+        encoder.copy_buffer_to_buffer(&self.atlas, 0, &next, 0, self.atlas.size());
+        self.atlas = next;
+        // Both compute and display bind the atlas. Keep the resident grid intact.
+        self.glyph_inputs = None;
+        if let Some((buf, group)) = &mut self.grid {
+            *group = bind(
+                &self.device,
+                self.display.get_bind_group_layout(0),
+                &[buf, &self.atlas],
+            );
+        }
+    }
+
     fn encode_frame(
         &mut self,
         encoder: &mut CommandEncoder,
@@ -198,6 +245,7 @@ impl Renderer {
             glyph_bytes: (self.fonts.jobs.len() + self.fonts.edges.len()) * 16,
             ..Default::default()
         };
+        self.grow_atlas(encoder);
         self.staging.begin(stats.glyph_bytes);
         if self.staging.mode == UploadMode::Legacy {
             rasterize(
@@ -220,6 +268,7 @@ impl Renderer {
                     &self.device,
                     &self.compute,
                     &self.atlas,
+                    self.atlas.size() / glyph_bytes(self.mode),
                     edges.len() as u64,
                 ));
             }
@@ -233,6 +282,10 @@ impl Renderer {
                 &g.group,
                 stats.glyphs as u32,
             );
+            // The encoder holds the buffers until this dispatch completes.
+            if g.edges.size() > EDGE_CACHE_BYTES as u64 {
+                self.glyph_inputs = None;
+            }
         }
         let dense = self.screen.dense();
         let cached = !matches!(self.mode, Mode::Full | Mode::Direct)
@@ -644,7 +697,13 @@ struct GlyphInputs {
 }
 
 impl GlyphInputs {
-    fn new(device: &Device, compute: &ComputePipeline, atlas: &Buffer, bytes: u64) -> Self {
+    fn new(
+        device: &Device,
+        compute: &ComputePipeline,
+        atlas: &Buffer,
+        slots: u64,
+        bytes: u64,
+    ) -> Self {
         let storage = |size| {
             device.create_buffer(&BufferDescriptor {
                 label: Some("glyph inputs"),
@@ -653,7 +712,7 @@ impl GlyphInputs {
                 mapped_at_creation: false,
             })
         };
-        let jobs = storage((SLOTS * 16) as u64);
+        let jobs = storage(slots * 16);
         let edges = storage(
             bytes
                 .next_power_of_two()
@@ -736,7 +795,10 @@ fn raster_and_reuse() {
             mapped_at_creation: false,
         })
     };
-    let atlas = buffer(BufferUsages::STORAGE | BufferUsages::COPY_SRC, size);
+    let atlas = buffer(
+        BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+        size,
+    );
     let read = buffer(BufferUsages::MAP_READ | BufferUsages::COPY_DST, 2 * size);
     let mut encoder = device.create_command_encoder(&Default::default());
     rasterize(
@@ -748,6 +810,7 @@ fn raster_and_reuse() {
         &atlas,
     );
     encoder.copy_buffer_to_buffer(&atlas, 0, &read, 0, size);
+    encoder.clear_buffer(&atlas, 0, None);
     let naive = compute_pipeline(&device, include_wgsl!("../tests/fixtures/naive.wgsl"));
     rasterize(&device, &mut encoder, &naive, [3, 3], &fonts, &atlas);
     encoder.copy_buffer_to_buffer(&atlas, 0, &read, size, size);
@@ -756,7 +819,11 @@ fn raster_and_reuse() {
         .map_async(MapMode::Read, |result| result.unwrap());
     device.poll(PollType::wait_indefinitely()).unwrap();
     let bytes = read.slice(..).get_mapped_range();
-    let (pixels, reference) = bytemuck::cast_slice::<_, f32>(&bytes).split_at(size as usize / 4);
+    let reference = bytemuck::cast_slice::<_, f32>(&bytes[size as usize..]);
+    let pixels: Vec<f32> = bytes[..size as usize / 4]
+        .iter()
+        .map(|&v| f32::from(v) / 16.)
+        .collect();
     for (i, (actual, expected)) in pixels.iter().zip(reference).enumerate() {
         assert_eq!(
             actual,
