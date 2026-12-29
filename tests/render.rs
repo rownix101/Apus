@@ -421,3 +421,39 @@ fn pipelined_frames_match_inline_before_queue_drain() {
         panic!("pipeline pixel mismatch on frame {}", pos as u64 / stride);
     }
 }
+
+#[test]
+#[ignore = "requires Vulkan, fontconfig and CJK fonts"]
+fn zoomed_glyphs_and_scrolling_match_full_redraw() {
+    use Step::*;
+    let mut c = Compare::new();
+    for steps in [-4, 1, 14] {
+        let cell = apus::CellSize::default().zoom(steps);
+        let (w, h) = (cell.width(), cell.height());
+        c.size.width = w * 16 + 3;
+        c.size.height = h * 5 + 2;
+        for (path, mode) in c
+            .paths
+            .iter_mut()
+            .zip([Mode::Full, Mode::Direct, Mode::Incremental])
+        {
+            path.renderer = Renderer::with_cell(&c.device, &c.queue, FORMAT, mode, cell);
+            path.motion = Motion::with_cell(cell);
+        }
+        c.step(Data("\x1bc\x1b[?25l\x1b[38;2;255;255;255;48;2;0;0;0m中"));
+        let pitch = (c.size.width * 4).next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT);
+        for half in 0..2 {
+            assert!(
+                (0..h).any(|y| (0..w)
+                    .any(|x| { c.pixels[(y * pitch + (half * w + x) * 4) as usize] > 80 })),
+                "missing half {half} at width {w}"
+            );
+        }
+        c.step(Data("\x1b[?25hA\x1b[4mB\x1b[0m"));
+        c.step(Data("\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6"));
+        c.step(Pan(h as f32 * 0.6));
+        c.step(Wheel(Scroll::Delta(1)));
+        c.step(Data(""));
+        c.step(NoCopy);
+    }
+}

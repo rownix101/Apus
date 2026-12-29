@@ -118,13 +118,20 @@ impl Gpu {
         };
         let mut animate = false;
         let mut counts = Vec::new();
-        self.renderers
-            .retain(|id, _| panes.iter().any(|p| p.id == *id));
+        self.renderers.retain(|id, renderer| {
+            panes.iter().any(|p| p.id == *id) && renderer.cell_size() == sessions[id].size.2
+        });
         let now = std::time::Instant::now();
         for pane in panes {
             let s = sessions.get_mut(&pane.id).unwrap();
             let renderer = self.renderers.entry(pane.id).or_insert_with(|| {
-                Renderer::new(&self.device, &self.queue, self.config.format, self.mode)
+                Renderer::with_cell(
+                    &self.device,
+                    &self.queue,
+                    self.config.format,
+                    self.mode,
+                    s.size.2,
+                )
             });
             let wakeups = s.wakeups.swap(0, Ordering::Relaxed);
             s.motion.set_theme(labels.theme);

@@ -246,3 +246,42 @@ fn theme_change_repaints_clean_cells_and_cancels_old_fades() {
     screen.capture(&mut term, &mut motion, now);
     assert!(!screen.reset);
 }
+
+#[test]
+fn reverse_selection_highlights_both_halves_and_restores_colours() {
+    use alacritty_terminal::{
+        index::{Column, Point, Side},
+        selection::{Selection, SelectionType},
+    };
+
+    let mut term = Term::new(Default::default(), &TermSize::new(6, 3), VoidListener);
+    let mut parser: Processor = Default::default();
+    parser.advance(&mut term, "A中BCDxyz\r\nend".as_bytes());
+    let mut motion = Motion::default();
+    let mut screen = Screen::default();
+    let now = Instant::now();
+    screen.capture(&mut term, &mut motion, now);
+    let original = screen.raw.clone();
+
+    let mut selection = Selection::new(
+        SelectionType::Simple,
+        Point::new(Line(2), Column(1)),
+        Side::Right,
+    );
+    selection.update(Point::new(Line(0), Column(2)), Side::Left);
+    term.selection = Some(selection);
+    assert_eq!(term.selection_to_string().as_deref(), Some("中BCDxyz\nen"));
+    screen.capture(&mut term, &mut motion, now);
+    assert_eq!(screen.changed, 13);
+    for cell in &screen.raw[1..14] {
+        assert_eq!(cell[2], motion.theme.accent);
+    }
+    assert_eq!(
+        &snapshot(&term, &mut Motion::default(), now)[META..],
+        &screen.raw[..18]
+    );
+
+    term.selection = None;
+    screen.capture(&mut term, &mut motion, now);
+    assert_eq!(screen.raw, original);
+}

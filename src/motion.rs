@@ -5,8 +5,6 @@ use alacritty_terminal::{
 };
 use std::time::Instant;
 
-const HEIGHT: i32 = crate::CELL_HEIGHT as i32;
-const ROW: f32 = HEIGHT as f32;
 const STEP_SECONDS: f32 = 0.060;
 const MAX_SECONDS: f32 = 0.110;
 const LEAD: f32 = 0.4;
@@ -67,6 +65,7 @@ struct Page {
 
 #[derive(Default)]
 pub struct Motion {
+    pub(crate) cell: crate::CellSize,
     pub(crate) theme: &'static crate::theme::Theme,
     // Pixel offsets relative to the terminal's integer display offset.
     scroll: Option<Tween>,
@@ -77,6 +76,16 @@ pub struct Motion {
 }
 
 impl Motion {
+    pub fn with_cell(cell: crate::CellSize) -> Self {
+        Self {
+            cell,
+            ..Default::default()
+        }
+    }
+    fn row(&self) -> f32 {
+        self.cell.height() as f32
+    }
+
     // Navigation snapshots store resolved colours, so discard stale fades.
     pub fn set_theme(&mut self, theme: &'static crate::theme::Theme) {
         if !std::ptr::eq(self.theme, theme) {
@@ -108,7 +117,7 @@ impl Motion {
             self.fraction = 0.;
             return;
         }
-        let delta = (before as f32 - term.grid().display_offset() as f32) * ROW;
+        let delta = (before as f32 - term.grid().display_offset() as f32) * self.row();
         if delta != 0. || self.fraction != 0. {
             let from = delta + self.shift(now);
             self.fraction = 0.;
@@ -124,13 +133,13 @@ impl Motion {
     pub fn pan<T: EventListener>(&mut self, term: &mut Term<T>, pixels: f32, now: Instant) {
         self.page = None;
         let before = term.grid().display_offset() as i32;
-        let target = (before as f32 * ROW + self.shift(now) + pixels)
-            .clamp(0., term.history_size() as f32 * ROW);
-        let rows = (target / ROW).ceil() as i32;
+        let target = (before as f32 * self.row() + self.shift(now) + pixels)
+            .clamp(0., term.history_size() as f32 * self.row());
+        let rows = (target / self.row()).ceil() as i32;
         if rows != before {
             term.scroll_display(Scroll::Delta(rows - before));
         }
-        self.fraction = target - rows as f32 * ROW;
+        self.fraction = target - rows as f32 * self.row();
         self.scroll = None;
     }
 
@@ -143,11 +152,12 @@ impl Motion {
         if !self.active {
             self.scroll = None;
         }
-        let pixels = (offset as f32 * ROW + shift)
+        let pixels = (offset as f32 * self.row() + shift)
             .round()
-            .clamp(0., history as f32 * ROW) as i32;
-        let rows = (pixels + HEIGHT - 1) / HEIGHT;
-        (rows, (rows * HEIGHT - pixels) as u32)
+            .clamp(0., history as f32 * self.row()) as i32;
+        let height = self.cell.height() as i32;
+        let rows = (pixels + height - 1) / height;
+        (rows, (rows * height - pixels) as u32)
     }
 
     pub(crate) fn cursor(&mut self, point: Option<(i32, i32)>, now: Instant) -> [f32; 2] {
@@ -155,7 +165,7 @@ impl Motion {
             self.cursor = None;
             return [-100., -100.];
         };
-        let to = [x as f32 * crate::CELL_WIDTH as f32, y as f32 * ROW];
+        let to = [x as f32 * self.cell.width() as f32, y as f32 * self.row()];
         let c = self.cursor.get_or_insert(Cursor {
             from: to,
             to,
@@ -166,7 +176,7 @@ impl Motion {
         let (position, mut velocity) = c.sample(now);
         if c.to != to {
             let distance = (to[0] - position[0]).hypot(to[1] - position[1]);
-            let seconds = (STEP_SECONDS + 0.000075 * (distance - crate::CELL_WIDTH as f32).max(0.))
+            let seconds = (STEP_SECONDS + 0.000075 * (distance - self.cell.width() as f32).max(0.))
                 .min(MAX_SECONDS);
             // Bound the initial slope so repeats preserve momentum without overshooting.
             for i in 0..2 {
@@ -192,7 +202,7 @@ impl Motion {
         }
         if offset != 0 || self.shift(now) != 0. {
             self.page = None;
-            let from = offset as f32 * ROW + self.shift(now);
+            let from = offset as f32 * self.row() + self.shift(now);
             term.scroll_display(Scroll::Bottom);
             self.fraction = 0.;
             self.scroll = Some(Tween {
@@ -207,6 +217,7 @@ impl Motion {
                     term,
                     &mut Self {
                         theme: self.theme,
+                        cell: self.cell,
                         ..Default::default()
                     },
                     now,

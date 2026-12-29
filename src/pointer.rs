@@ -1,5 +1,5 @@
 use alacritty_terminal::term::TermMode;
-use apus::{CELL_HEIGHT, CELL_WIDTH};
+
 use winit::{
     dpi::PhysicalPosition,
     event::{MouseButton, MouseScrollDelta, TouchPhase},
@@ -24,8 +24,8 @@ impl Context {
 
     fn cell(self, p: Position) -> (usize, usize) {
         (
-            (p.x as usize / CELL_WIDTH as usize).min(self.size.0 - 1),
-            (p.y as usize / CELL_HEIGHT as usize).min(self.size.1 - 1),
+            (p.x as usize / self.size.2.width() as usize).min(self.size.0 - 1),
+            (p.y as usize / self.size.2.height() as usize).min(self.size.1 - 1),
         )
     }
 
@@ -62,6 +62,7 @@ impl Context {
 pub enum Action {
     Send(Vec<u8>),
     History(MouseScrollDelta),
+    Select { position: Position, start: bool },
     Ignore,
 }
 
@@ -69,6 +70,7 @@ pub enum Action {
 pub struct Pointer {
     cursor: Option<Position>,
     pressed: Option<u8>,
+    selecting: bool,
     finger: Option<Finger>,
     remainder: f64,
     route: Option<(bool, bool)>,
@@ -86,6 +88,12 @@ impl Pointer {
     }
     pub fn moved(&mut self, ctx: Context, p: Position) -> Action {
         let prev = self.cursor.replace(p);
+        if self.selecting {
+            return Action::Select {
+                position: p,
+                start: false,
+            };
+        }
         let motion = ctx.mode.contains(TermMode::MOUSE_MOTION)
             || (self.pressed.is_some() && ctx.mode.contains(TermMode::MOUSE_DRAG));
         if ctx.reports() && motion && !prev.is_some_and(|old| ctx.cell(old) == ctx.cell(p)) {
@@ -104,6 +112,19 @@ impl Pointer {
             MouseButton::Right => 2,
             _ => return Action::Ignore,
         };
+        if button == MouseButton::Left {
+            if down && !ctx.reports() {
+                self.selecting = true;
+                return Action::Select {
+                    position: p,
+                    start: true,
+                };
+            }
+            if !down && self.selecting {
+                self.selecting = false;
+                return Action::Ignore;
+            }
+        }
         if down {
             if !ctx.reports() {
                 return Action::Ignore;
@@ -143,7 +164,7 @@ impl Pointer {
         }
         let y = match delta {
             MouseScrollDelta::LineDelta(_, y) => y as f64,
-            MouseScrollDelta::PixelDelta(d) => d.y / CELL_HEIGHT as f64,
+            MouseScrollDelta::PixelDelta(d) => d.y / ctx.size.2.height() as f64,
         };
         if y == 0. {
             return Action::Ignore;
@@ -220,7 +241,7 @@ mod tests {
                 | TermMode::SGR_MOUSE
                 | TermMode::ALT_SCREEN
                 | TermMode::ALTERNATE_SCROLL,
-            size: Size(100, 30),
+            size: Size(100, 30, Default::default()),
             mods: ModifiersState::empty(),
         }
     }
@@ -274,6 +295,47 @@ mod tests {
         assert_eq!(ptr.wheel(ctx, delta, Moved), sent(b"\x1bOB"));
         ctx.mode.remove(TermMode::ALTERNATE_SCROLL);
         assert_eq!(ptr.wheel(ctx, delta, Moved), Action::History(delta));
+    }
+
+    #[test]
+    fn zoomed_mouse_uses_physical_cell_boundaries() {
+        let mut ctx = tui();
+        ctx.size.2 = apus::CellSize::default().zoom(5);
+        assert_eq!(ctx.cell(Position::new(14.9, 32.9)), (0, 0));
+        assert_eq!(ctx.cell(Position::new(15., 33.)), (1, 1));
+        let pty = ctx.size.pty();
+        assert_eq!((pty.cell_width, pty.cell_height), (15, 33));
+    }
+
+    #[test]
+    fn shift_drag_stays_local_until_release() {
+        let mut ptr = Pointer::default();
+        let mut ctx = tui();
+        ctx.mode.insert(TermMode::MOUSE_MOTION);
+        ctx.mods = ModifiersState::SHIFT;
+        let position = Position::new(10., 20.);
+        ptr.locate(position);
+        assert_eq!(
+            ptr.button(ctx, MouseButton::Left, true),
+            Action::Select {
+                position,
+                start: true
+            }
+        );
+        ctx.mods = ModifiersState::empty();
+        let position = Position::new(80., 20.);
+        assert_eq!(
+            ptr.moved(ctx, position),
+            Action::Select {
+                position,
+                start: false
+            }
+        );
+        assert_eq!(ptr.button(ctx, MouseButton::Left, false), Action::Ignore);
+        assert!(matches!(
+            ptr.moved(ctx, Position::default()),
+            Action::Send(_)
+        ));
     }
 
     #[test]

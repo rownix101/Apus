@@ -1,6 +1,6 @@
 use crate::font::{EDGE_CACHE_BYTES, Fonts, SLOTS};
 use crate::screen::{self, HEADER, Packed};
-use crate::{UploadMode, upload::Uploads};
+use crate::{CellSize, UploadMode, upload::Uploads};
 use alacritty_terminal::{Term, event::EventListener};
 use wgpu::{util::DeviceExt, *};
 
@@ -32,25 +32,32 @@ pub enum Mode {
 }
 
 // The benchmark reference shader stores f32 instead of packed sample counts.
-fn glyph_bytes(mode: Mode) -> u64 {
-    match mode {
-        #[cfg(feature = "bench-ab")]
-        Mode::NaiveRaster => 20 * 22 * 4,
-        _ => 20 * 22,
+impl Mode {
+    fn naive(self) -> bool {
+        match self {
+            #[cfg(feature = "bench-ab")]
+            Mode::NaiveRaster => true,
+            _ => false,
+        }
     }
+}
+
+fn glyph_bytes(mode: Mode, cell: CellSize) -> u64 {
+    u64::from(cell.stride() * cell.height()) * if mode.naive() { 4 } else { 1 }
 }
 const INITIAL_SLOTS: usize = 128;
 
-fn glyph_atlas(device: &Device, slots: usize, mode: Mode) -> Buffer {
+fn glyph_atlas(device: &Device, slots: usize, mode: Mode, cell: CellSize) -> Buffer {
     device.create_buffer(&BufferDescriptor {
         label: Some("glyph atlas"),
-        size: slots as u64 * glyph_bytes(mode),
+        size: slots as u64 * glyph_bytes(mode, cell),
         usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
 }
 
 pub struct Renderer {
+    cell: CellSize,
     mode: Mode,
     screen: screen::Screen,
     retained: Option<Texture>,
@@ -74,12 +81,22 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn new(device: &Device, queue: &Queue, format: TextureFormat, mode: Mode) -> Self {
+        Self::with_cell(device, queue, format, mode, CellSize::default())
+    }
+
+    pub fn with_cell(
+        device: &Device,
+        queue: &Queue,
+        format: TextureFormat,
+        mode: Mode,
+        cell: CellSize,
+    ) -> Self {
         let upload = match std::env::var("APUS_UPLOAD").as_deref() {
             Ok("legacy") => UploadMode::Legacy,
             Ok("reuse") => UploadMode::Reuse,
             _ => UploadMode::Ring,
         };
-        Self::with_upload(device, queue, format, mode, upload)
+        Self::build(device, queue, format, mode, upload, cell)
     }
 
     pub fn with_upload(
@@ -89,7 +106,26 @@ impl Renderer {
         mode: Mode,
         upload: UploadMode,
     ) -> Self {
-        let atlas = glyph_atlas(device, INITIAL_SLOTS, mode);
+        Self::build(device, queue, format, mode, upload, CellSize::default())
+    }
+
+    pub fn cell_size(&self) -> CellSize {
+        self.cell
+    }
+
+    fn build(
+        device: &Device,
+        queue: &Queue,
+        format: TextureFormat,
+        mode: Mode,
+        upload: UploadMode,
+        cell: CellSize,
+    ) -> Self {
+        if mode.naive() {
+            assert_eq!(cell, CellSize::default());
+        }
+        let atlas = glyph_atlas(device, INITIAL_SLOTS, mode, cell);
+        let groups = [cell.stride().div_ceil(20), cell.height()];
         #[cfg(feature = "bench-ab")]
         let (compute, dispatch, scatter_threshold) = match mode {
             Mode::NaiveRaster => (
@@ -97,11 +133,11 @@ impl Renderer {
                 [3, 3],
                 4,
             ),
-            Mode::Unbatched => (pipeline(device), [1, 22], usize::MAX),
-            _ => (pipeline(device), [1, 22], 4),
+            Mode::Unbatched => (pipeline(device), groups, usize::MAX),
+            _ => (pipeline(device), groups, 4),
         };
         #[cfg(not(feature = "bench-ab"))]
-        let (compute, dispatch, scatter_threshold) = (pipeline(device), [1, 22], 4);
+        let (compute, dispatch, scatter_threshold) = (pipeline(device), groups, 4);
         let shader = device.create_shader_module(include_wgsl!("display.wgsl"));
         let display = device.create_render_pipeline(&RenderPipelineDescriptor {
             label: None,
@@ -117,10 +153,11 @@ impl Renderer {
                 entry_point: None,
                 targets: &[Some(format.into())],
                 compilation_options: PipelineCompilationOptions {
-                    constants: &[(
-                        "naive_atlas",
-                        if glyph_bytes(mode) == 440 { 0. } else { 1. },
-                    )],
+                    constants: &[
+                        ("cell_width", cell.width() as f64),
+                        ("cell_height", cell.height() as f64),
+                        ("naive_atlas", u8::from(mode.naive()) as f64),
+                    ],
                     ..Default::default()
                 },
             }),
@@ -131,6 +168,7 @@ impl Renderer {
             cache: None,
         });
         Self {
+            cell,
             mode,
             screen: Default::default(),
             retained: None,
@@ -160,6 +198,11 @@ impl Renderer {
         motion: &mut crate::motion::Motion,
         now: std::time::Instant,
     ) {
+        if motion.cell != self.cell {
+            let theme = motion.theme;
+            *motion = crate::motion::Motion::with_cell(self.cell);
+            motion.set_theme(theme);
+        }
         if self.mode == Mode::Full {
             self.full_snapshot = screen::snapshot(term, motion, now);
         } else {
@@ -174,6 +217,20 @@ impl Renderer {
             screen::prepare_full(&mut self.fonts, &self.full_snapshot, &mut self.cells);
         } else {
             self.screen.prepare(&mut self.fonts, &mut self.cells);
+        }
+        // Transform only newly outlined glyphs, before supersampling.
+        if self.cell != CellSize::default() {
+            let sx = self.cell.width() as f32 / crate::CELL_WIDTH as f32;
+            let sy = self.cell.height() as f32 / crate::CELL_HEIGHT as f32;
+            for [x0, y0, x1, y1] in &mut self.fonts.edges {
+                *x0 *= sx;
+                *x1 *= sx;
+                *y0 *= sy;
+                *y1 *= sy;
+            }
+            for job in &mut self.fonts.jobs {
+                job[3] = self.cell.stride() / 4;
+            }
         }
     }
 
@@ -198,13 +255,14 @@ impl Renderer {
             return;
         };
         let needed = last as usize + 1;
-        if needed as u64 * glyph_bytes(self.mode) <= self.atlas.size() {
+        if needed as u64 * glyph_bytes(self.mode, self.cell) <= self.atlas.size() {
             return;
         }
         let next = glyph_atlas(
             &self.device,
             needed.next_power_of_two().min(SLOTS),
             self.mode,
+            self.cell,
         );
         encoder.copy_buffer_to_buffer(&self.atlas, 0, &next, 0, self.atlas.size());
         self.atlas = next;
@@ -268,7 +326,7 @@ impl Renderer {
                     &self.device,
                     &self.compute,
                     &self.atlas,
-                    self.atlas.size() / glyph_bytes(self.mode),
+                    self.atlas.size() / glyph_bytes(self.mode, self.cell),
                     edges.len() as u64,
                 ));
             }
@@ -293,13 +351,13 @@ impl Renderer {
             && (!dense || self.screen.reset)
             && target.usage().contains(TextureUsages::COPY_DST)
             && size.height >= self.screen.height()
-            && size.height + crate::CELL_HEIGHT <= self.device.limits().max_texture_dimension_2d;
+            && size.height + self.cell.height() <= self.device.limits().max_texture_dimension_2d;
         self.update_grid(encoder, cached, dense, &mut stats);
         stats.staged_bytes = self.staging.finish(encoder);
         let (_, group) = self.grid.as_ref().unwrap();
         if cached {
             let size = Extent3d {
-                height: size.height + crate::CELL_HEIGHT,
+                height: size.height + self.cell.height(),
                 ..size
             };
             if self.retained.as_ref().is_none_or(|t| t.size() != size) {
@@ -332,6 +390,7 @@ impl Renderer {
                 bounds,
                 self.screen.top(),
                 self.screen.height(),
+                self.cell.height(),
             );
             stats.copied_pixels = u64::from(bounds.width) * u64::from(bounds.height);
         } else {
@@ -627,8 +686,9 @@ fn present_rows(
     bounds: screen::Rect,
     top: u32,
     height: u32,
+    row_height: u32,
 ) {
-    let ring = height + crate::CELL_HEIGHT;
+    let ring = height + row_height;
     let mut copy = |src, dst, h| {
         if h == 0 {
             return;

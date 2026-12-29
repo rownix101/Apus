@@ -1,6 +1,8 @@
 // Four header records followed by one or two grids of packed cells.
 @group(0) @binding(0) var<storage, read> cells: array<vec2u>;
 @group(0) @binding(1) var<storage, read> atlas: array<u32>;
+override cell_width: u32 = 10u;
+override cell_height: u32 = 22u;
 override naive_atlas: bool = false;
 
 struct VertexOutput {
@@ -22,8 +24,9 @@ fn rgb(n: u32) -> vec3f {
 fn shade(cell: vec2u, local: vec2u) -> vec3f {
     let slot = (cell.x >> 24u) | ((cell.y >> 16u) & 0xf00u);
     let flags = cell.y >> 28u;
-    let x = local.x + (flags & 1u) * 10u;
-    let pixel = slot * 440u + local.y * 20u + x;
+    let x = local.x + (flags & 1u) * cell_width;
+    let stride = ((2u * cell_width + 3u) / 4u) * 4u;
+    let pixel = (slot * cell_height + local.y) * stride + x;
     var a: f32;
     if naive_atlas {
         a = bitcast<f32>(atlas[pixel]);
@@ -31,9 +34,9 @@ fn shade(cell: vec2u, local: vec2u) -> vec3f {
         let samples = (atlas[pixel / 4u] >> ((pixel % 4u) * 8u)) & 255u;
         a = f32(samples) * .0625;
     }
-    if (flags & 2u) != 0u && local.y == 19u { a = 1.; }
+    if (flags & 2u) != 0u && local.y == cell_height * 19u / 22u { a = 1.; }
     if (flags & 4u) != 0u { a = min(1., a * 1.45); }
-    if (flags & 8u) != 0u && local.y == 11u { a = 1.; }
+    if (flags & 8u) != 0u && local.y == cell_height / 2u { a = 1.; }
     return mix(rgb(cell.y), rgb(cell.x), a);
 }
 
@@ -44,7 +47,7 @@ fn fragment(input: VertexOutput) -> @location(0) vec4f {
     let motion = cells[2];
     let cursor = cells[3];
     let p = vec2u(pos.xy) + vec2u(0u, motion.x);
-    let size = vec2u(10, 22);
+    let size = vec2u(cell_width, cell_height);
     let grid = p / size;
     let local = p % size;
     var color = rgb(cells[1].x);
@@ -71,7 +74,7 @@ fn fragment(input: VertexOutput) -> @location(0) vec4f {
 
         // Pixel coverage keeps subpixel cursor movement smooth and text sharp.
         let d = vec2f(vec2u(p.x, logical * size.y + local.y)) - bitcast<vec2f>(cursor);
-        let coverage = clamp(min(d + 1., vec2f(2., 22.) - d), vec2f(0.), vec2f(1.));
+        let coverage = clamp(min(d + 1., vec2f(2., f32(cell_height)) - d), vec2f(0.), vec2f(1.));
         if cursor.x != 0xffffffffu {
             color = mix(color, rgb(cell.x), coverage.x * coverage.y);
         }

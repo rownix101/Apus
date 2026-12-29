@@ -6,7 +6,7 @@ mod layout;
 mod pointer;
 mod window;
 
-use apus::{CELL_HEIGHT, CELL_WIDTH, motion};
+use apus::{CELL_HEIGHT, CELL_WIDTH, CellSize, motion};
 use bar::{Bar, Labels};
 use layout::*;
 use pointer::{Action, Context, Pointer};
@@ -18,6 +18,8 @@ use alacritty_terminal::{
     event::{Event, EventListener, WindowSize},
     event_loop::{EventLoopSender, Msg},
     grid::{Dimensions, Scroll},
+    index::{Column, Line, Point as GridPoint, Side},
+    selection::{Selection, SelectionType},
     sync::FairMutex,
     term::TermMode,
     tty,
@@ -40,20 +42,21 @@ type Point = PhysicalPosition<f64>;
 type Events = EventLoopProxy<(Id, Event)>;
 
 #[derive(Clone, Copy, PartialEq)]
-struct Size(usize, usize);
+struct Size(usize, usize, CellSize);
 impl Size {
-    fn from(p: PhysicalSize<u32>) -> Self {
+    fn from(p: PhysicalSize<u32>, cell: CellSize) -> Self {
         Self(
-            (p.width / CELL_WIDTH).max(2) as usize,
-            (p.height / CELL_HEIGHT).max(1) as usize,
+            (p.width / cell.width()).max(2) as usize,
+            (p.height / cell.height()).max(1) as usize,
+            cell,
         )
     }
     fn pty(&self) -> WindowSize {
         WindowSize {
             num_cols: self.0 as u16,
             num_lines: self.1 as u16,
-            cell_width: CELL_WIDTH as u16,
-            cell_height: CELL_HEIGHT as u16,
+            cell_width: self.2.width() as u16,
+            cell_height: self.2.height() as u16,
         }
     }
 }
@@ -115,7 +118,7 @@ impl Session {
             let term = self.term.lock();
             Context {
                 mode: *term.mode(),
-                size: Size(term.columns(), term.screen_lines()),
+                size: Size(term.columns(), term.screen_lines(), self.size.2),
                 mods: self.mods,
             }
         };
@@ -129,6 +132,33 @@ impl Session {
             _ => return,
         };
         match action {
+            Action::Select { position, start } => {
+                let mut term = self.term.lock();
+                let (offset, skip) = self.motion.viewport(
+                    term.grid().display_offset(),
+                    term.history_size(),
+                    Instant::now(),
+                );
+                let width = self.size.2.width() as usize;
+                let height = self.size.2.height() as usize;
+                let x = position.x as usize;
+                let y = (position.y as usize).min(term.screen_lines() * height - 1);
+                let line = Line(((y + skip as usize) / height) as i32 - offset);
+                let col = Column((x / width).min(term.columns() - 1));
+                let point = GridPoint::new(line, col);
+                let side = if x >= col.0 * width + width / 2 {
+                    Side::Right
+                } else {
+                    Side::Left
+                };
+                if start {
+                    term.selection = Some(Selection::new(SelectionType::Simple, point, side));
+                } else if let Some(selection) = &mut term.selection {
+                    selection.update(point, side);
+                }
+                drop(term);
+                self.window.request_redraw();
+            }
             Action::Send(bytes) if !bytes.is_empty() => {
                 let _ = self.tx.send(Msg::Input(bytes.into()));
             }
@@ -228,7 +258,7 @@ impl Session {
             title: String::new(),
             pointer: Default::default(),
             mods: Default::default(),
-            motion: Default::default(),
+            motion: motion::Motion::with_cell(size.2),
         })
     }
     fn resize(&mut self, size: Size) {
@@ -236,7 +266,7 @@ impl Session {
             return;
         }
         self.size = size;
-        self.motion = Default::default();
+        self.motion = motion::Motion::with_cell(size.2);
         self.term.lock().resize(size);
         let _ = self.tx.send(Msg::Resize(size.pty()));
     }
@@ -247,6 +277,8 @@ impl Drop for Session {
     }
 }
 struct Frame {
+    cell: CellSize,
+    zoom_delta: f64,
     command: Option<Command>,
     window: Arc<Window>,
     gpu: window::Gpu,
@@ -277,6 +309,8 @@ impl Frame {
         window.set_ime_allowed(true);
         let gpu = pollster::block_on(window::Gpu::new(window.clone()));
         Ok(Self {
+            cell: Default::default(),
+            zoom_delta: 0.,
             command: None,
             size: window.inner_size(),
             window,
@@ -322,6 +356,17 @@ impl Frame {
         let side = pane.side(p.x as u32, (p.y as u32).max(pane.body.y));
         Some(Place::Split(pane.id, side))
     }
+    fn zoom(&mut self, steps: i32, sessions: &mut HashMap<Id, Session>) {
+        let cell = if steps == 0 {
+            CellSize::default()
+        } else {
+            self.cell.zoom(steps)
+        };
+        if self.cell != cell {
+            self.cell = cell;
+            self.sync(sessions);
+        }
+    }
     fn sync(&mut self, sessions: &mut HashMap<Id, Session>) {
         let (w, h) = self.tabs.minimum();
         self.window
@@ -338,9 +383,13 @@ impl Frame {
             sessions
                 .get_mut(&pane.id)
                 .unwrap()
-                .resize(Size::from(PhysicalSize::new(r.width, r.height)));
+                .resize(Size::from(PhysicalSize::new(r.width, r.height), self.cell));
         }
-        self.capture = None;
+        if let Some(id) = self.capture.take()
+            && let Some(session) = sessions.get_mut(&id)
+        {
+            session.pointer = Pointer::default();
+        }
         self.update_title(sessions);
         self.window.request_redraw();
     }
@@ -432,6 +481,8 @@ enum Destination {
     Cancel,
 }
 struct App {
+    // X11 requires the clipboard owner to stay alive after copying.
+    clipboard: Option<arboard::Clipboard>,
     theme: &'static Theme,
     events: Events,
     next: Id,
@@ -457,7 +508,7 @@ impl App {
             wakeups: Default::default(),
         };
         let body = single_body(f.size.width, f.size.height);
-        let size = Size::from(PhysicalSize::new(body.width, body.height));
+        let size = Size::from(PhysicalSize::new(body.width, body.height), f.cell);
         let session = match Session::new(f.window.clone(), proxy, size, id == 1) {
             Ok(s) => s,
             Err(e) => {
@@ -674,6 +725,26 @@ impl App {
             && let PhysicalKey::Code(code) = event.physical_key
         {
             match code {
+                KeyCode::Equal | KeyCode::NumpadAdd => return f.zoom(1, &mut self.sessions),
+                KeyCode::Minus | KeyCode::NumpadSubtract => return f.zoom(-1, &mut self.sessions),
+                KeyCode::Digit0 | KeyCode::Numpad0 => return f.zoom(0, &mut self.sessions),
+                KeyCode::KeyC if f.mods.shift_key() => {
+                    let text = self.sessions[&id].term.lock().selection_to_string();
+                    if let Some(text) = text.filter(|s| !s.is_empty()) {
+                        let result = match &mut self.clipboard {
+                            Some(clipboard) => clipboard.set_text(text),
+                            None => arboard::Clipboard::new().and_then(|mut clipboard| {
+                                clipboard.set_text(text)?;
+                                self.clipboard = Some(clipboard);
+                                Ok(())
+                            }),
+                        };
+                        if let Err(err) = result {
+                            eprintln!("Apus: could not copy selection: {err}");
+                        }
+                    }
+                    return;
+                }
                 KeyCode::KeyT if f.mods.shift_key() => {
                     if !event.repeat {
                         self.cancel();
@@ -770,7 +841,12 @@ impl ApplicationHandler<(Id, Event)> for App {
                 f.sync(&mut self.sessions);
             }
             WindowEvent::RedrawRequested => f.draw(&mut self.sessions, self.theme),
-            WindowEvent::ModifiersChanged(m) => f.mods = m.state(),
+            WindowEvent::ModifiersChanged(m) => {
+                f.mods = m.state();
+                if !f.mods.control_key() {
+                    f.zoom_delta = 0.;
+                }
+            }
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
@@ -856,6 +932,23 @@ impl ApplicationHandler<(Id, Event)> for App {
                     .unwrap()
                     .pointer(event, &mut self.sessions)
             }
+            WindowEvent::MouseWheel { delta, phase, .. }
+                if self.drag.is_none() && f.mods.control_key() =>
+            {
+                let amount = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y as f64,
+                    MouseScrollDelta::PixelDelta(p) => p.y / 60.,
+                };
+                if phase == TouchPhase::Started || f.zoom_delta * amount < 0. {
+                    f.zoom_delta = 0.;
+                }
+                f.zoom_delta += amount;
+                let steps = f.zoom_delta.trunc() as i32;
+                f.zoom_delta = f.zoom_delta.fract();
+                if steps != 0 {
+                    f.zoom(steps, &mut self.sessions);
+                }
+            }
             WindowEvent::MouseInput { .. }
             | WindowEvent::MouseWheel { .. }
             | WindowEvent::Touch(_)
@@ -876,6 +969,7 @@ fn main() {
     }
     let el = builder.build().unwrap();
     let mut app = App {
+        clipboard: None,
         theme: command::load(),
         events: el.create_proxy(),
         next: 1,

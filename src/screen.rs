@@ -1,7 +1,6 @@
 use crate::motion::Motion;
 use crate::theme::Theme;
-use crate::{CELL_HEIGHT, CELL_WIDTH, font::Fonts};
-use alacritty_terminal::index::Line;
+use crate::{CellSize, font::Fonts};
 use alacritty_terminal::{
     Term,
     event::EventListener,
@@ -12,6 +11,7 @@ use alacritty_terminal::{
     },
     vte::ansi::{Color, CursorShape},
 };
+use alacritty_terminal::{index::Line, selection::SelectionRange};
 use std::{ops::Range, time::Instant};
 const PALETTE: [u32; 256] = {
     let axis = [0, 95, 135, 175, 215, 255];
@@ -70,13 +70,17 @@ fn pack(slot: u32, [_, fg, bg, flags]: Word) -> Packed {
 }
 
 #[inline]
-fn word(cell: &Cell, left: u32, theme: &Theme) -> Word {
+fn word(cell: &Cell, left: u32, theme: &Theme, selected: bool) -> Word {
     let flags = cell.flags;
-    let (mut fg, mut bg) = (rgb(cell.fg, theme), rgb(cell.bg, theme));
+    let (mut fg, mut bg) = if selected {
+        (theme.bg, theme.accent)
+    } else {
+        (rgb(cell.fg, theme), rgb(cell.bg, theme))
+    };
     if flags.is_empty() {
         return [cell.c as u32, fg, bg, 0];
     }
-    if flags.contains(Flags::INVERSE) {
+    if !selected && flags.contains(Flags::INVERSE) {
         std::mem::swap(&mut fg, &mut bg)
     }
     let spacer = flags.contains(Flags::WIDE_CHAR_SPACER);
@@ -96,6 +100,8 @@ fn word(cell: &Cell, left: u32, theme: &Theme) -> Word {
 
 #[derive(Default, Clone, Copy)]
 struct View {
+    cell: CellSize,
+    selection: Option<SelectionRange>,
     cols: usize,
     rows: usize,
     offset: i32,
@@ -128,12 +134,40 @@ impl View {
             now,
         );
         Self {
+            cell: motion.cell,
+            selection: term.selection.as_ref().and_then(|s| s.to_range(term)),
             cols: term.columns(),
             rows,
             offset,
             skip,
-            cursor: visible.then_some([x, y + offset as f32 * CELL_HEIGHT as f32]),
+            cursor: visible.then_some([x, y + offset as f32 * motion.cell.height() as f32]),
         }
+    }
+
+    fn selected_columns(self, row: usize, cells: &[Cell]) -> Range<usize> {
+        let Some(s) = self.selection else { return 0..0 };
+        let line = Line(row as i32 - self.offset);
+        if line < s.start.line || line > s.end.line {
+            return 0..0;
+        }
+        let mut start = if line == s.start.line || s.is_block {
+            s.start.column.0
+        } else {
+            0
+        };
+        let mut end = if line == s.end.line || s.is_block {
+            s.end.column.0 + 1
+        } else {
+            self.cols
+        };
+        // Both cells share a glyph, including when only its spacer was selected.
+        if start > 0 && cells[start].flags.contains(Flags::WIDE_CHAR_SPACER) {
+            start -= 1;
+        }
+        if end < self.cols && cells[end - 1].flags.contains(Flags::WIDE_CHAR) {
+            end += 1;
+        }
+        start..end
     }
 
     fn cursor_bits(self) -> [u32; 2] {
@@ -154,8 +188,10 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, motion: &mut Motion, now: Inst
     cells.push([v.skip, x, y, 0]);
     for row in 0..v.visible_rows() {
         let mut left = 0;
-        for cell in &term.grid()[Line(row as i32 - v.offset)][..] {
-            let data = word(cell, left, motion.theme);
+        let source = &term.grid()[Line(row as i32 - v.offset)][..];
+        let selected = v.selected_columns(row, source);
+        for (col, cell) in source.iter().enumerate() {
+            let data = word(cell, left, motion.theme, selected.contains(&col));
             left = data[0];
             cells.push(data);
         }
@@ -305,6 +341,15 @@ impl Screen {
             _ => {}
         }
         term.reset_damage();
+        // Changing a selection does not damage the terminal grid.
+        if !scan && self.view.selection != next.selection {
+            for range in [self.view.selection, next.selection].into_iter().flatten() {
+                let first = (range.start.line.0 + next.offset).max(0);
+                let last = (range.end.line.0 + next.offset).min(rows as i32 - 1);
+                self.bounds
+                    .extend((first..=last).map(|i| LineDamageBounds::new(i as usize, 0, cols - 1)));
+            }
+        }
         if scan {
             // Alacritty rotates whole rows on scroll, even when history is full.
             // An allocation address is only a rotation hint: compare every cell
@@ -361,8 +406,9 @@ impl Screen {
                 0
             };
             let fresh = &mut self.scratch[start..end];
-            for (cell, out) in source[start..end].iter().zip(fresh.iter_mut()) {
-                *out = word(cell, left, self.theme);
+            let selected = next.selected_columns(b.line, source);
+            for (i, (cell, out)) in source[start..end].iter().zip(fresh.iter_mut()).enumerate() {
+                *out = word(cell, left, self.theme, selected.contains(&(start + i)));
                 left = out[0];
             }
             let old = &mut self.raw[base + start..base + end];
@@ -380,10 +426,10 @@ impl Screen {
                 self.changed += last - first;
                 self.spans.push(base + first..base + last);
                 let rect = Rect {
-                    x: first as u32 * CELL_WIDTH,
-                    y: (base / cols) as u32 * CELL_HEIGHT,
-                    width: (last - first) as u32 * CELL_WIDTH,
-                    height: CELL_HEIGHT,
+                    x: first as u32 * next.cell.width(),
+                    y: (base / cols) as u32 * next.cell.height(),
+                    width: (last - first) as u32 * next.cell.width(),
+                    height: next.cell.height(),
                 };
                 if let Some(last) = self.rects.last_mut()
                     && last.x == rect.x
@@ -402,12 +448,12 @@ impl Screen {
     // the physical seam of the ring even though it is contiguous on screen.
     fn cursor_damage(&mut self, view: View, head: usize) {
         let Some([x, y]) = view.cursor else { return };
-        let ring = (view.rows as u32 + 1) * CELL_HEIGHT;
+        let ring = (view.rows as u32 + 1) * view.cell.height();
         if y >= ring as f32 {
             return;
         }
-        let top = (y as u32 + head as u32 * CELL_HEIGHT) % ring;
-        let height = (CELL_HEIGHT + u32::from(y.fract() != 0.)).min(ring - y as u32);
+        let top = (y as u32 + head as u32 * view.cell.height()) % ring;
+        let height = (view.cell.height() + u32::from(y.fract() != 0.)).min(ring - y as u32);
         let rect = Rect {
             x: x as u32,
             y: top,
@@ -544,10 +590,10 @@ impl Screen {
     }
 
     pub fn top(&self) -> u32 {
-        self.head as u32 * CELL_HEIGHT + self.view.skip
+        self.head as u32 * self.view.cell.height() + self.view.skip
     }
     pub fn height(&self) -> u32 {
-        self.view.rows as u32 * CELL_HEIGHT
+        self.view.rows as u32 * self.view.cell.height()
     }
 
     /// Sort by physical row and merge adjacent writes, including across line ends.
