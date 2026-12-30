@@ -4,16 +4,23 @@ use crate::{
     layout::{Id, Pane},
 };
 use apus::{Mode, Pipeline, Renderer};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 use std::{collections::HashMap, sync::atomic::Ordering};
 use wgpu::{CurrentSurfaceTexture, Device, Instance, Queue, Surface, SurfaceConfiguration};
-use winit::window::Window;
+use winit::{dpi::PhysicalSize, window::Window};
+
+fn surface_size(size: PhysicalSize<u32>, limit: u32) -> Option<PhysicalSize<u32>> {
+    (size.width != 0 && size.height != 0)
+        .then(|| PhysicalSize::new(size.width.min(limit), size.height.min(limit)))
+}
 
 pub struct Gpu {
+    lost: Arc<AtomicBool>,
     pipeline: Option<Pipeline>,
     force_pipeline: bool,
     surface: Surface<'static>,
     config: SurfaceConfiguration,
+    suspended: bool,
     device: Device,
     queue: Queue,
     labels: Renderer,
@@ -23,24 +30,43 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    pub async fn new(window: Arc<Window>) -> Self {
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+
+    pub async fn new(window: Arc<Window>) -> Result<Self, Box<dyn std::error::Error>> {
+        let weak = Arc::downgrade(&window);
         let size = window.inner_size();
         let instance = Instance::default();
-        let surface = instance.create_surface(window).unwrap();
+        let surface = instance.create_surface(window)?;
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 compatible_surface: Some(&surface),
                 ..Default::default()
             })
-            .await
-            .expect("Vulkan adapter required");
+            .await?;
         eprintln!("Apus GPU: {:?}", adapter.get_info().name);
-        let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
+        let (device, queue) = adapter.request_device(&Default::default()).await?;
+        let lost = Arc::new(AtomicBool::new(false));
+        let signal = lost.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            if reason == wgpu::DeviceLostReason::Unknown {
+                eprintln!("Apus GPU lost: {message}");
+                signal.store(true, Ordering::Release);
+                if let Some(window) = weak.upgrade() {
+                    window.request_redraw();
+                }
+            }
+        });
+        let extent = surface_size(size, device.limits().max_texture_dimension_2d);
+        let size = extent.unwrap_or(PhysicalSize::new(1, 1));
         let mut config = surface
-            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
-            .unwrap();
+            .get_default_config(&adapter, size.width, size.height)
+            .ok_or("No compatible surface format")?;
         config.usage |= surface.get_capabilities(&adapter).usages & wgpu::TextureUsages::COPY_DST;
-        surface.configure(&device, &config);
+        if extent.is_some() {
+            surface.configure(&device, &config);
+        }
         let stats = std::env::var("APUS_STATS").as_deref() == Ok("1");
         let mode = match std::env::var("APUS_RENDERER").as_deref() {
             Ok("full") => Mode::Full,
@@ -59,34 +85,49 @@ impl Gpu {
         } else {
             None
         };
-        Self {
+        Ok(Self {
+            lost,
             pipeline,
             force_pipeline: setting.as_deref() == Ok("1"),
             surface,
             config,
+            suspended: extent.is_none(),
             device,
             queue,
             labels: renderer,
             renderers: HashMap::new(),
             mode,
             stats,
-        }
+        })
     }
 
-    pub fn resize(&mut self, w: u32, h: u32) {
+    pub fn size(&self) -> PhysicalSize<u32> {
+        PhysicalSize::new(self.config.width, self.config.height)
+    }
+
+    pub fn resize(&mut self, size: PhysicalSize<u32>) -> Option<PhysicalSize<u32>> {
+        let extent = surface_size(size, self.device.limits().max_texture_dimension_2d);
+        self.suspended = extent.is_none();
+        let size = extent?;
         if let Some(p) = &mut self.pipeline {
             p.finish();
         }
-        self.config.width = w.max(1);
-        self.config.height = h.max(1);
-        self.surface.configure(&self.device, &self.config)
+        self.config.width = size.width;
+        self.config.height = size.height;
+        self.surface.configure(&self.device, &self.config);
+        Some(size)
     }
 
     fn acquire(&self, window: &Window) -> Option<wgpu::SurfaceTexture> {
         use CurrentSurfaceTexture::*;
         match self.surface.get_current_texture() {
             Success(f) | Suboptimal(f) => Some(f),
-            Outdated | Lost => {
+            Lost => {
+                self.lost.store(true, Ordering::Release);
+                window.request_redraw();
+                None
+            }
+            Outdated => {
                 self.surface.configure(&self.device, &self.config);
                 window.request_redraw();
                 None
@@ -106,6 +147,9 @@ impl Gpu {
         panes: &[Pane],
         sessions: &mut HashMap<Id, Session>,
     ) {
+        if self.suspended {
+            return;
+        }
         // Overlap CPU-only work with the previous submission and presentation.
         // No terminal lock is held while waiting for the worker or swapchain.
         let early = if self.pipeline.as_ref().is_some_and(Pipeline::pending) {
@@ -193,5 +237,16 @@ impl Gpu {
         self.queue.submit([encoder.finish()]);
         window.pre_present_notify();
         frame.present();
+    }
+}
+
+#[test]
+fn surface_extent_handles_minimize_oversize_and_restore() {
+    for (w, h) in [(0, 0), (0, 800), (800, 0)] {
+        assert_eq!(surface_size(PhysicalSize::new(w, h), 8192), None);
+    }
+    for (w, h) in [(1, 1), (1920, 1080), (u32::MAX, 900), (800, u32::MAX)] {
+        let size = surface_size(PhysicalSize::new(w, h), 8192).unwrap();
+        assert_eq!(size, PhysicalSize::new(w.min(8192), h.min(8192)));
     }
 }

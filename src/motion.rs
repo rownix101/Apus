@@ -111,6 +111,16 @@ impl Motion {
     pub fn scroll<T: EventListener>(&mut self, term: &mut Term<T>, action: Scroll, now: Instant) {
         self.page = None;
         let before = term.grid().display_offset();
+        // The grid adds the signed delta to its current offset before clamping.
+        let action = match action {
+            Scroll::Delta(n) => {
+                let target = before
+                    .saturating_add_signed(n as isize)
+                    .min(term.history_size());
+                Scroll::Delta(target as i32 - before as i32)
+            }
+            other => other,
+        };
         term.scroll_display(action);
         if matches!(action, Scroll::Bottom) {
             self.scroll = None;
@@ -131,6 +141,9 @@ impl Motion {
     }
 
     pub fn pan<T: EventListener>(&mut self, term: &mut Term<T>, pixels: f32, now: Instant) {
+        if !pixels.is_finite() {
+            return;
+        }
         self.page = None;
         let before = term.grid().display_offset() as i32;
         let target = (before as f32 * self.row() + self.shift(now) + pixels)
@@ -158,6 +171,10 @@ impl Motion {
         let height = self.cell.height() as i32;
         let rows = (pixels + height - 1) / height;
         (rows, (rows * height - pixels) as u32)
+    }
+
+    pub(crate) fn snap_cursor(&mut self) {
+        self.cursor = None;
     }
 
     pub(crate) fn cursor(&mut self, point: Option<(i32, i32)>, now: Instant) -> [f32; 2] {
@@ -295,6 +312,21 @@ mod tests {
         let mut parser: Processor = Default::default();
         parser.advance(&mut term, b"A\r\nB\r\nC\r\nD\r\nE");
         term
+    }
+
+    #[test]
+    fn extreme_scroll_stays_within_history() {
+        let mut term = history();
+        let mut m = Motion::default();
+        let now = Instant::now();
+        m.scroll(&mut term, Scroll::Delta(1), now);
+        m.scroll(&mut term, Scroll::Delta(i32::MAX), now);
+        assert_eq!(term.grid().display_offset(), term.history_size());
+        m.scroll(&mut term, Scroll::Delta(i32::MIN), now);
+        assert_eq!(term.grid().display_offset(), 0);
+        m.pan(&mut term, 11., now);
+        m.pan(&mut term, f32::NAN, now);
+        assert_eq!(snapshot(&term, &mut m, now)[1][0], 11);
     }
 
     #[test]

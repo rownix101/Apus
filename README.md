@@ -2,7 +2,7 @@
 
 # Apus
 
-Rust + wgpu 的 Linux 终端模拟器原型。运行需要支持 Vulkan 的图形环境、Fontconfig（含 `fc-match`）和等宽字体。中文建议安装 Noto Sans CJK。
+Rust + wgpu 的 Linux 终端模拟器原型。运行需要支持 Vulkan 的图形环境、Fontconfig（含 `fc-match`）和等宽字体。中文建议安装 Noto Sans CJK，彩色 emoji 建议安装 Noto Color Emoji。
 
 ## 安装
 
@@ -30,11 +30,25 @@ cargo run --locked -- /bin/bash --noprofile --norc
 
 按 `Ctrl++`（也可用 `Ctrl+=`）放大正文，`Ctrl+-` 缩小，`Ctrl+0` 恢复默认大小。也可以按住 `Ctrl` 滚动鼠标滚轮或触控板。缩放范围为 60% 到 240%，当前窗口的标签页和分屏共用字号。标签栏、窗格标题和命令面板保持原大小。
 
-鼠标左键拖选文字，按 `Ctrl+Shift+C` 复制到系统剪贴板。单击终端正文取消选区。在接管鼠标的程序中，按住 `Shift` 再拖选。`Ctrl+C` 仍发送给终端程序。
+鼠标左键拖选文字，按 `Ctrl+Shift+C` 复制到系统剪贴板，按 `Ctrl+Shift+V` 粘贴到当前窗格。程序开启括号粘贴模式时，多行内容作为一次粘贴发送。单击终端正文取消选区。在接管鼠标的程序中，按住 `Shift` 再拖选。`Ctrl+C` 仍发送给终端程序。
 
 启用鼠标模式的 TUI（如设置了 `:set mouse=a` 的 Neovim）可以接收鼠标点击、拖动、滚轮和触控板滚动。触屏轻点模拟左键单击，单指上下滑动模拟滚轮。按住 Shift 滚动可浏览终端历史。未启用鼠标模式时，普通屏幕滚动历史，备用屏幕在启用备用滚动模式时将滚动转换为上下方向键。
 
 滚轮和翻页使用 140 毫秒缓动，触控板的像素滚动直接跟手。光标先加速再减速，单格移动用时 60 毫秒，前 30 毫秒完成约 65% 的位移，跨行和远距离移动最长 110 毫秒。连续按方向键会延续同方向的速度。左右键、Home、End 和翻页键触发内容变化时，新旧画面用 120 毫秒交叉淡化。从历史记录按这些键会平滑回到底部，普通键入仍立即返回。动画结束后停止连续重绘。
+
+## Shell 命令
+
+在 Apus 启动的交互式 Bash、Zsh 或 fish 中输入 `apus` 和空格，按 Tab 补全子命令、主题名或分屏方向。例如输入 `apus theme pa` 后按 Tab 可补全为 `apus theme paper`。补全通过会话临时脚本加载，不修改用户配置。
+
+| 命令 | 用途 |
+| --- | --- |
+| `apus help` | 查看命令用法和快捷键 |
+| `apus theme list` | 列出全部内建主题 |
+| `apus theme paper` | 将同一 Apus 进程的所有窗口切换到 paper 并保存设置 |
+| `apus split right` | 在发出命令的窗格旁新建 shell，方向支持 `left`、`right`、`top`、`bottom` |
+| `apus tab new` | 在发出命令的窗口中新建标签页 |
+
+`apus help` 和 `apus theme list` 也可在外部终端运行。其他子命令通过私有 Unix 套接字联系当前 Apus 进程。单独运行 `apus` 仍会启动新实例。若要启动与子命令同名的程序，请指定程序路径。
 
 ## 内建主题
 
@@ -50,7 +64,7 @@ cargo run --locked -- /bin/bash --noprofile --norc
 
 ## 标签页、分屏与多窗口
 
-点击标签栏的 `+` 或按 `Ctrl+Shift+T` 新建 shell。启动参数指定的程序只在首个标签运行。`Ctrl+Tab` 和 `Ctrl+Shift+Tab` 前后切换，点击窗格切换输入焦点，`Ctrl+Shift+W` 关闭当前窗格。
+点击标签栏的 `+` 或按 `Ctrl+Shift+T` 新建 shell。启动参数指定的程序只在首个标签运行。`Ctrl+Tab` 切换到下一个标签页，`Ctrl+Shift+Tab` 切换到上一个。`Alt+1` 到 `Alt+9` 按从左到右的顺序直达第 1 到第 9 个标签页，编号不存在时保持当前页。点击窗格切换输入焦点，`Ctrl+Shift+W` 关闭当前窗格。
 
 - **关闭标签**　点击标签右侧的 `×` 会结束该标签中的所有终端，包括分屏。关闭后台标签不切换当前页。关闭窗口中的最后一个标签时，窗口自动关闭。
 - **分屏**　按住另一个标签直接拖进当前终端，靠近左、右、上、下任一边松开。拖动时标题栏提示分屏方向。可以继续往已有窗格中拖入标签，形成嵌套分屏。
@@ -64,8 +78,8 @@ cargo run --locked -- /bin/bash --noprofile --norc
 1. `main.rs` 用 winit 收集窗口事件，alacritty_terminal 在 PTY 线程中按顺序处理输出。合并同一帧的重复重绘通知，协议应答直接转发。
 2. `screen.rs` 按终端报告的受影响范围比对字符、颜色和样式，随后释放终端锁。滚动时旋转环形网格并校验内容，复用未变化的行。光标动画只标记前后两个位置。
 3. `font.rs` 共享已解析的字体。大批量新字形由最多 4 个 Rayon 工作线程并行展开轮廓，再按首次出现顺序分配图集槽位。缓存未命中的字形批量上传。
-4. `raster.wgsl` 为每条字形扫描线筛选相交边，再用 4×4 子像素采样计算非零环绕填充。覆盖率保存在 GPU 存储缓冲区，0 号槽留空。默认字号下图集共 4096 个 20×22 槽位，约 6.88 MiB。
-5. `screen.rs` 在支持 AVX2 的 x86-64 CPU 上批量检查重复单元格，每组 8 个相同单元格只打包一次。短更新和其他平台走标量路径。`gpu.rs` 合并相邻的网格更新。每个 GPU 单元格用 8 字节保存字形编号、两个真彩色值和样式位。更新零散时，`scatter.wgsl` 将一次上传的多个补丁并行写入网格。
+4. `raster.wgsl` 为每条字形扫描线筛选相交边，再用 4×4 子像素采样计算非零环绕填充。覆盖率保存在 GPU 存储缓冲区，0 号槽留空。默认字号下图集从 128 个槽位按需增长至 8192 个 20×22 槽位，覆盖率每像素 1 字节，上限约 3.44 MiB。彩色位图另行分配。
+5. `screen.rs` 在支持 AVX2 的 x86-64 或支持 NEON 的 ARM64 CPU 上批量检查重复单元格，每组检查 8 个单元格，相邻多组内容完全相同时只打包一次。字形查找使用 512 项直接映射缓存，命中时可跳过哈希表查询。少于 32 个单元格的更新和不支持对应指令集的平台走标量路径。`gpu.rs` 合并相邻的网格更新。每个 GPU 单元格用 8 字节保存字形编号、两个真彩色值和样式位。更新零散时，`scatter.wgsl` 将一次上传的多个补丁并行写入网格。
 6. `display.wgsl` 在持久纹理上只重绘变化区域，再由 GPU 将可见行复制到当前窗口图像。整屏变化或翻页淡化时直接绘制整帧。正常显示无需读回显存。
 
 ## CPU 与 GPU 异步流水线
@@ -89,21 +103,37 @@ cargo bench --locked --bench render --features bench-ab > target/render.csv
 python3 benches/summarize.py target/render.csv
 # 真实窗口 PTY 吞吐，运行时请勿向测试窗口输入
 cargo run --release --locked -- python3 benches/pty_throughput.py --output target/pty.csv
+# X11 / XWayland 桌面，需 python-xlib 和支持 _NET_CLIENT_LIST 的窗口管理器
+cargo build --release --locked
+XMODIFIERS=@im=none python3 benches/input_latency.py target/release/apus
 ```
 
+
+输入基准只向新建的测试窗口交替发送 F5、F6。PTY 子进程收到对应序列后切换背景色，脚本读取窗口像素，预热两次后统计 50 次成功样本的中位数和 P95，并单独报告超时。测试中请保持窗口可见且不要输入。合成按键可能被输入法或桌面环境过滤，结果不包含物理键盘、合成器最终呈现和显示器扫描延迟。
 
 ## 验证
 
 ```sh
 cargo test --locked
-# 包括依赖 Vulkan 和中英文字体的显存读回测试
+# 包括 Vulkan 显存读回和交互式 shell 编辑测试，需中英文字体、Noto Color Emoji、Bash、Zsh 和 fish 4.x
 cargo test --locked -- --include-ignored
 cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
 
+## 文字、输入与恢复
+
+- 默认单元格为 10×22 物理像素。合成字符先做 NFC 规范化，剩余附加符号由 Rustybuzz 在单元格内定位。粗体优先使用 Fontconfig 匹配的粗体字形，缺失时回退到普通字体。
+- 仓库中的 `vendor/alacritty_terminal` 基于 0.26.0。终端写入时把同一 emoji 的后续码点保存在首格中，复制时保留原始序列。常见家庭组合、职业、肤色、国旗、键帽和带 VS16 的红心各占两列。例如 `A👨‍👩‍👧‍👦B` 共占四列。升级终端依赖时需保留此改动并复测。
+- 以 Bash、Zsh 或 fish 启动时，Apus 为当前会话创建临时脚本，通过 `PROMPT_COMMAND`、`ZDOTDIR` 和 `XDG_DATA_DIRS` 加载，不改写用户配置。默认 Backspace 和 Delete 按整组删除 emoji，支持 fish 的 autopair 标准绑定。Bash 和 Zsh 在编辑非 ASCII 文本时通过管道调用当前 Apus 可执行文件计算字素边界。Zsh 启用 `COMBINING_CHARS`，Bash 对默认退格绑定关闭 Readline 的 `bind-tty-special-chars`，防止每次提示时重置按键。Apus 会话中的 Bash 还会关闭 Readline 的活动区域高亮（`enable-active-region`），避免快速粘贴时移动高亮片段造成短暂的错位。括号粘贴仍然开启。
+- 普通屏幕进入括号粘贴模式时，Apus 通过前台进程组识别当前 shell，按其实际计宽方式换算光标位置。编辑时保留 shell 的逻辑行，显示和复制时将跨行组合重新排到可用列宽，光标紧跟组合字符。进入嵌套 fish 也能加载删除绑定。自定义按键、覆盖启动变量、跳过启动脚本或清空环境可能使集成失效。备用屏幕保持原有光标行为。
+- 支持 F1–F12、方向键、Home、End、Insert、Delete 和翻页键的常用 xterm 修饰键序列。Apus 自身快捷键优先。
+- 收到设备异常丢失通知或渲染表面丢失时，窗口尝试重建 GPU 资源，保留现有 PTY、子进程和历史。初始化失败后延迟重试。
+
 ## 当前限制
 
-固定 10×22 物理像素单元格，尚无缩放、复杂文本塑形、组合字符、彩色 emoji、鼠标选区和剪贴板支持。粗体通过调整覆盖率近似。单帧超过 4095 个不同字形时，超出部分会显示为空白。设备丢失恢复、完整键盘协议和真实桌面环境下的端到端输入延迟仍需验证。
+- 每个单元格最多取前 32 个附加码点用于显示。每进程最多登记 16384 种不同的组合，超过后新组合回退到首码点。尚未支持跨单元格的复杂文字塑形。emoji 依赖字体提供对应的 PNG 位图，外观可能为黑白图案，缺失时回退到轮廓、基础字符或替代符号。部分 shell 和 TUI 自行计算列宽，编辑时可能与终端不同步。超长命令超出 shell 编辑器的可视范围时，终端只能重排 shell 实际回显的内容。向上浏览历史时保留原始行布局。
+- 每个渲染器可同时缓存 8191 个非空字形，粗体和常规字形分别计数。容量或设备单次轮廓缓冲区不足时，未能分配的字形显示为空心方框。
+- 尚未完整支持 Kitty 键盘协议。GPU 重建已通过模拟丢失通知验证，真实驱动重置仍需验证。桌面输入基准限于 X11 / XWayland，未测量物理按键到屏幕发光的总延迟。
 
 ## 发布
 

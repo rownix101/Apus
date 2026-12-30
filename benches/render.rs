@@ -74,6 +74,35 @@ impl Workload {
                         i % 216 + 16,
                         i
                     ),
+                    // Use APUS_FRAMES=1 to isolate first use after ASCII warmup.
+                    "emoji_cold" if i < WARMUP => String::from("\r\nwarmup"),
+                    "emoji_cold" => {
+                        let mut symbols = (0x1f300..=0x1faff)
+                            .filter_map(char::from_u32)
+                            .filter(|&c| unicode_width::UnicodeWidthChar::width(c) == Some(2));
+                        let mut data = String::new();
+                        for _ in 0..8 {
+                            data.push_str("\r\n");
+                            data.extend(symbols.by_ref().take(columns / 2 - 1));
+                        }
+                        data
+                    }
+                    "emoji" | "emoji_mixed" => {
+                        let mixed = ["😀", "👍🏽", "🚀", "👩‍💻", "🇨🇳", "👨‍👩‍👧‍👦", "❤️", "🏳️‍🌈"];
+                        let mut data = String::new();
+                        for row in 0..8 {
+                            data.push_str("\r\n");
+                            for col in 0..columns / 2 - 1 {
+                                let n = i * 9 + row + col;
+                                if case == "emoji" {
+                                    data.push(char::from_u32(0x1f600 + (n % 80) as u32).unwrap());
+                                } else {
+                                    data.push_str(mixed[n % mixed.len()]);
+                                }
+                            }
+                        }
+                        data
+                    }
                     "burst" => {
                         let mut data = String::new();
                         for row in 0..32 {
@@ -447,7 +476,10 @@ fn main() {
             .unwrap_or_else(|_| CASES.join(","))
             .split(',')
         {
-            assert!(CASES.contains(&case), "unknown workload {case}");
+            assert!(
+                CASES.contains(&case) || matches!(case, "emoji" | "emoji_mixed" | "emoji_cold"),
+                "unknown workload {case}"
+            );
             let work = Workload::new(case, width, height, frames + WARMUP);
             for round in 1..=rounds {
                 let mut modes = vec![

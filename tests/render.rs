@@ -336,7 +336,7 @@ fn incremental_matches_full() {
     c.step(Resize(480, 134));
     c.step(Data("\x1b[?25l\x1b[2J\x1b[6;1HA中"));
     let mut rebuilt = false;
-    for i in 0..36 {
+    for i in 0..72 {
         let chars = (0..120)
             .map(|j| char::from_u32(0x4e00 + i * 120 + j).unwrap())
             .collect::<String>();
@@ -456,4 +456,97 @@ fn zoomed_glyphs_and_scrolling_match_full_redraw() {
         c.step(Data(""));
         c.step(NoCopy);
     }
+}
+
+#[test]
+#[ignore = "requires Vulkan, fontconfig and Noto Color Emoji"]
+fn color_emoji_and_combining_input_match_full_redraw() {
+    let mut c = Compare::new();
+    c.step(Step::Data("\x1b[?25l😀"));
+    let pitch = (c.size.width * 4).next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT) as usize;
+    for col in 0..2 {
+        assert!(
+            (0..CELL_HEIGHT as usize).any(|y| {
+                let start = y * pitch + col * CELL_WIDTH as usize * 4;
+                c.pixels[start..start + CELL_WIDTH as usize * 4]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|p| p[2] > 180 && p[1] > 100 && p[0] < 95)
+            }),
+            "missing yellow face in column {col}"
+        );
+    }
+    let added = c.step(Step::Data("😃"));
+    assert_eq!(
+        added.glyph_bytes,
+        (2 * CELL_WIDTH * CELL_HEIGHT + 1) as usize * 4
+    );
+    assert_eq!(c.step(Step::Data("😃")).glyph_bytes, 0);
+    for text in [
+        "e",
+        "\u{301}",
+        "か",
+        "\u{3099}",
+        "🚀🐱🌈",
+        "🦀",
+        "\r\n👩\u{200d}💻",
+    ] {
+        c.step(Step::Data(text));
+    }
+    c.step(Step::Data("\x1b[2J\x1b[H"));
+    for ch in "👨‍👩‍👧‍👦".chars() {
+        c.step(Step::Data(&ch.to_string()));
+    }
+    for col in 0..8 {
+        let visible = (0..CELL_HEIGHT as usize).any(|y| {
+            let start = y * pitch + col * CELL_WIDTH as usize * 4;
+            c.pixels[start..start + CELL_WIDTH as usize * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p != &c.pixels[120 * 4..121 * 4])
+        });
+        assert_eq!(visible, col < 2, "family at column {col}");
+    }
+    c.step(Step::Data("\x1b[1;3HX"));
+    c.step(Step::Data("\r🇨🇳👍🏽❤️x\u{301}"));
+    c.step(Step::Resize(211, 150));
+    c.step(Step::Data("\r\n😀"));
+}
+
+#[test]
+#[ignore = "requires Vulkan, fontconfig and Noto Color Emoji"]
+fn emoji_growth_preserves_existing_tiles() {
+    let mut c = Compare::new();
+    c.step(Step::Data("\x1b[?25l😀"));
+    let pitch = (c.size.width * 4).next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT) as usize;
+    let row = c.pixels[..pitch * CELL_HEIGHT as usize].to_vec();
+    // Cross the initial 64 KiB allocation while the first row stays visible.
+    let added = c.step(Step::Data("\r\n😁😂😃😄😅😆😇😈😉😊😋😌😍😎😏😐😑😒😓😔"));
+    assert_eq!(added.glyphs, 20);
+    assert_eq!(&c.pixels[..row.len()], row);
+}
+
+#[test]
+#[ignore = "requires Vulkan, fontconfig and Noto Color Emoji"]
+fn enlarged_emoji_preserves_detail_beyond_32_rows() {
+    let mut c = Compare::new();
+    let cell = apus::CellSize::default().zoom(14);
+    let (w, h) = (cell.width(), cell.height());
+    c.size.width = w * 16;
+    c.size.height = h * 5;
+    for (path, mode) in c
+        .paths
+        .iter_mut()
+        .zip([Mode::Full, Mode::Direct, Mode::Incremental])
+    {
+        path.renderer = Renderer::with_cell(&c.device, &c.queue, FORMAT, mode, cell);
+        path.motion = Motion::with_cell(cell);
+    }
+    c.step(Step::Data("\x1b[?25l😀🚀🐱🌈👩‍💻🇨🇳👍🏽❤️"));
+    let pitch = (c.size.width * 4).next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT) as usize;
+    let rows = c.pixels.chunks_exact(pitch).take(h as usize);
+    let distinct: std::collections::HashSet<_> = rows.map(|row| &row[..8 * w as usize]).collect();
+    assert!(distinct.len() > 32, "only {} distinct rows", distinct.len());
 }

@@ -4,7 +4,7 @@ use crate::{CellSize, font::Fonts};
 use alacritty_terminal::{
     Term,
     event::EventListener,
-    grid::Dimensions,
+    grid::{Dimensions, Grid},
     term::{
         LineDamageBounds, TermDamage, TermMode,
         cell::{Cell, Flags},
@@ -48,11 +48,11 @@ fn rgb(c: Color, theme: &Theme) -> u32 {
 pub type Word = [u32; 4];
 const META: usize = 2;
 
-// CPU cells contain Unicode scalars. Once mapped to a 12-bit atlas slot, both
-// 24-bit colours and all four style flags fit in a single 8-byte GPU cell.
+// CPU cells contain Unicode scalars or cluster IDs. Once mapped to a 13-bit atlas slot, both
+// 24-bit colours and three remaining style flags fit in a single 8-byte GPU cell.
 pub type Packed = [u32; 2];
 pub const HEADER: usize = 4;
-const _: () = assert!(crate::font::SLOTS <= 4096);
+const _: () = assert!(crate::font::SLOTS <= 8192);
 
 fn pack_header([size, [skip, x, y, layout]]: [Word; META]) -> [Packed; HEADER] {
     // Keep the animated cursor in its own word so a tick uploads only 8 bytes.
@@ -66,7 +66,63 @@ fn pack_header([size, [skip, x, y, layout]]: [Word; META]) -> [Packed; HEADER] {
 
 #[inline]
 fn pack(slot: u32, [_, fg, bg, flags]: Word) -> Packed {
-    [fg | (slot << 24), bg | ((slot >> 8) << 24) | (flags << 28)]
+    [
+        fg | (slot << 24),
+        bg | ((slot >> 8) << 24) | ((flags & 3) << 29) | ((flags & 8) << 28),
+    ]
+}
+
+// Shape bounded clusters without changing the PTY grid or copied text.
+fn display_char(cell: &Cell) -> u32 {
+    let Some(marks) = cell.zerowidth().filter(|s| !s.is_empty()) else {
+        return cell.c as u32;
+    };
+    // Sequence IDs survive atlas resets. Compare the complete input on a hit,
+    // including selectors and joiners, before skipping NFC and interning.
+    struct Entry {
+        base: char,
+        marks: Vec<char>,
+        id: u32,
+    }
+    thread_local! {
+        static RECENT: std::cell::RefCell<[Option<Entry>; 64]> =
+            const { std::cell::RefCell::new([const { None }; 64]) };
+    }
+    let marks = &marks[..marks.len().min(32)];
+    let index = (cell.c as usize ^ marks[marks.len() - 1] as usize ^ (marks.len() * 17)) % 64;
+    RECENT.with_borrow_mut(|cache| {
+        let slot = &mut cache[index];
+        if let Some(entry) = slot
+            && entry.base == cell.c
+            && entry.marks == marks
+        {
+            return entry.id;
+        }
+        let id = normalized_id(cell.c, marks);
+        let entry = slot.get_or_insert_with(|| Entry {
+            base: cell.c,
+            marks: Vec::new(),
+            id,
+        });
+        entry.base = cell.c;
+        entry.marks.clear();
+        entry.marks.extend_from_slice(marks);
+        entry.id = id;
+        id
+    })
+}
+
+fn normalized_id(base: char, marks: &[char]) -> u32 {
+    use unicode_normalization::UnicodeNormalization;
+    let mut chars = std::iter::once(base).chain(marks.iter().copied()).nfc();
+    let first = chars.next().unwrap();
+    let Some(next) = chars.next() else {
+        return first as u32;
+    };
+    let mut text = String::from(first);
+    text.push(next);
+    text.extend(chars);
+    crate::font::sequence(&text)
 }
 
 #[inline]
@@ -78,7 +134,7 @@ fn word(cell: &Cell, left: u32, theme: &Theme, selected: bool) -> Word {
         (rgb(cell.fg, theme), rgb(cell.bg, theme))
     };
     if flags.is_empty() {
-        return [cell.c as u32, fg, bg, 0];
+        return [display_char(cell), fg, bg, 0];
     }
     if !selected && flags.contains(Flags::INVERSE) {
         std::mem::swap(&mut fg, &mut bg)
@@ -93,7 +149,7 @@ fn word(cell: &Cell, left: u32, theme: &Theme, selected: bool) -> Word {
     } else if flags.contains(Flags::HIDDEN) {
         ' ' as u32
     } else {
-        cell.c as u32
+        display_char(cell)
     };
     [c, fg, bg, bits]
 }
@@ -110,9 +166,13 @@ struct View {
 }
 
 impl View {
-    fn sample<T: EventListener>(term: &Term<T>, motion: &mut Motion, now: Instant) -> Self {
-        let grid = term.grid();
-        let (offset, skip) = motion.viewport(grid.display_offset(), term.history_size(), now);
+    fn sample<T: EventListener>(
+        term: &Term<T>,
+        grid: &Grid<Cell>,
+        motion: &mut Motion,
+        now: Instant,
+    ) -> Self {
+        let (offset, skip) = motion.viewport(grid.display_offset(), grid.history_size(), now);
         let vi = term.mode().contains(TermMode::VI);
         let mut point = if vi {
             term.vi_mode_cursor.point
@@ -129,6 +189,30 @@ impl View {
         let visible = (vi || term.mode().contains(TermMode::SHOW_CURSOR))
             && term.cursor_style().shape != CursorShape::Hidden
             && (0..rows as i32 + i32::from(skip != 0)).contains(&row);
+        // A tween across wrapped emoji runs draws the cursor over earlier
+        // glyphs. Track the actual insertion point while appending a cluster.
+        if visible
+            && !vi
+            && term.mode().contains(TermMode::BRACKETED_PASTE)
+            && !term.mode().contains(TermMode::ALT_SCREEN)
+        {
+            let previous = if point.column.0 >= 2 {
+                Some(&grid[point.line][point.column - 2])
+            } else if point.column.0 == 0 && point.line.0 > 0 {
+                let row = &grid[point.line - 1i32][..];
+                row.last()
+                    .filter(|c| c.flags.contains(Flags::WRAPLINE))
+                    .and_then(|_| row.get(row.len().saturating_sub(2)))
+            } else {
+                None
+            };
+            if previous.is_some_and(|cell| {
+                cell.flags.contains(Flags::WIDE_CHAR)
+                    && cell.zerowidth().is_some_and(|marks| !marks.is_empty())
+            }) {
+                motion.snap_cursor();
+            }
+        }
         let [x, y] = motion.cursor(
             visible.then_some((point.column.0 as i32, point.line.0)),
             now,
@@ -181,14 +265,16 @@ impl View {
 
 // Reference path also used to check the retained grid after arbitrary ANSI input.
 pub fn snapshot<T: EventListener>(term: &Term<T>, motion: &mut Motion, now: Instant) -> Vec<Word> {
-    let v = View::sample(term, motion, now);
+    let layout = term.shell_layout();
+    let grid = layout.as_ref().unwrap_or_else(|| term.grid());
+    let v = View::sample(term, grid, motion, now);
     let mut cells = Vec::with_capacity(META + v.cols * v.visible_rows());
     let [x, y] = v.cursor_bits();
     cells.push([v.cols as u32, v.rows as u32, motion.theme.bg, 0]);
     cells.push([v.skip, x, y, 0]);
     for row in 0..v.visible_rows() {
         let mut left = 0;
-        let source = &term.grid()[Line(row as i32 - v.offset)][..];
+        let source = &grid[Line(row as i32 - v.offset)][..];
         let selected = v.selected_columns(row, source);
         for (col, cell) in source.iter().enumerate() {
             let data = word(cell, left, motion.theme, selected.contains(&col));
@@ -205,14 +291,20 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, motion: &mut Motion, now: Inst
     cells
 }
 
-fn glyph(fonts: &mut Fonts, data: Word) -> Packed {
-    pack(fonts.glyph(char::from_u32(data[0]).unwrap_or('�')), data)
+fn glyph(fonts: &mut Fonts, mut data: Word) -> Packed {
+    let slot = fonts.glyph_slot(crate::font::key(&data));
+    // Blank tiles have no second half. Reserve that combination for missing
+    // glyphs so atlas overflow never silently turns text into spaces.
+    if slot == 0 {
+        data[3] = (data[3] & !1) | u32::from(!matches!(data[0], 0 | 9 | 32));
+    }
+    pack(slot, data)
 }
 
 fn pack_cells(fonts: &mut Fonts, raw: &[Word], out: &mut [Packed]) {
     debug_assert_eq!(raw.len(), out.len());
-    #[cfg(target_arch = "x86_64")]
-    if raw.len() >= 32 && std::is_x86_feature_detected!("avx2") {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if raw.len() >= 32 && simd_available() {
         // SAFETY: runtime feature check above.
         return unsafe { pack_runs(fonts, raw, out) };
     }
@@ -222,35 +314,74 @@ fn pack_cells(fonts: &mut Fonts, raw: &[Word], out: &mut [Packed]) {
 }
 
 #[cfg(target_arch = "x86_64")]
+fn simd_available() -> bool {
+    std::is_x86_feature_detected!("avx2")
+}
+
+#[cfg(target_arch = "aarch64")]
+fn simd_available() -> bool {
+    std::arch::is_aarch64_feature_detected!("neon")
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn pack_runs(fonts: &mut Fonts, raw: &[Word], out: &mut [Packed]) {
+fn uniform_block(block: &[Word; 8], expected: &Word) -> bool {
     use std::arch::x86_64::*;
+    // SAFETY: each pair of 16-byte words fits in this eight-word block.
+    unsafe {
+        let ptr = block.as_ptr().cast::<__m256i>();
+        let first = _mm256_broadcastsi128_si256(_mm_loadu_si128(expected.as_ptr().cast()));
+        let mut diff = _mm256_setzero_si256();
+        for j in 0..4 {
+            diff = _mm256_or_si256(
+                diff,
+                _mm256_xor_si256(first, _mm256_loadu_si256(ptr.add(j))),
+            );
+        }
+        _mm256_testz_si256(diff, diff) != 0
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+fn uniform_block(block: &[Word; 8], expected: &Word) -> bool {
+    use std::arch::aarch64::*;
+    // SAFETY: each Word contains exactly four u32 lanes.
+    let first = unsafe { vld1q_u32(expected.as_ptr()) };
+    let mut diff = vdupq_n_u32(0);
+    for word in block {
+        let next = unsafe { vld1q_u32(word.as_ptr()) };
+        diff = vorrq_u32(diff, veorq_u32(first, next));
+    }
+    vmaxvq_u32(diff) == 0
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+fn pack_runs(fonts: &mut Fonts, raw: &[Word], out: &mut [Packed]) {
+    let (blocks, tail) = raw.as_chunks::<8>();
+    let (dst, rest) = out.as_chunks_mut::<8>();
     let mut i = 0;
-    for block in raw.as_chunks::<8>().0 {
-        // SAFETY: each pair of 16-byte words fits in this eight-word block.
-        let uniform = unsafe {
-            let ptr = block.as_ptr().cast::<__m256i>();
-            let first = _mm256_broadcastsi128_si256(_mm_loadu_si128(ptr.cast()));
-            let mut diff = _mm256_setzero_si256();
-            for j in 0..4 {
-                diff = _mm256_or_si256(
-                    diff,
-                    _mm256_xor_si256(first, _mm256_loadu_si256(ptr.add(j))),
-                );
+    while i < blocks.len() {
+        let block = &blocks[i];
+        if uniform_block(block, &block[0]) {
+            let packed = glyph(fonts, block[0]);
+            dst[i].fill(packed);
+            i += 1;
+            // Carry the packed value across full blocks of the same run.
+            while i < blocks.len() && uniform_block(&blocks[i], &block[0]) {
+                dst[i].fill(packed);
+                i += 1;
             }
-            _mm256_testz_si256(diff, diff) != 0
-        };
-        let dst = &mut out[i..i + 8];
-        if uniform {
-            dst.fill(glyph(fonts, block[0]));
         } else {
-            for (d, &w) in dst.iter_mut().zip(block) {
+            for (d, &w) in dst[i].iter_mut().zip(block) {
                 *d = glyph(fonts, w);
             }
+            i += 1;
         }
-        i += 8;
     }
-    for (d, &w) in out[i..].iter_mut().zip(&raw[i..]) {
+    for (d, &w) in rest.iter_mut().zip(tail) {
         *d = glyph(fonts, w);
     }
 }
@@ -260,7 +391,7 @@ pub fn prepare_full(fonts: &mut Fonts, raw: &[Word], cells: &mut Vec<Packed>) {
     cells.clear();
     cells.extend(pack_header([raw[0], raw[1]]));
     let source = &raw[META..];
-    if source.len() >= 128 {
+    if source.len() >= 8 {
         fonts.preload(source.iter());
     }
     cells.resize(HEADER + source.len(), [0; 2]);
@@ -281,6 +412,7 @@ pub struct Rect {
 pub struct Screen {
     theme: &'static Theme,
     view: View,
+    reflowed: bool,
     head: usize,
     // GPU pages alternate between offsets 0 and one physical grid. The CPU
     // mirror always keeps the current page first.
@@ -308,20 +440,33 @@ impl Screen {
         self.spans.clear();
         self.rects.clear();
         self.changed = 0;
+        // Bash may deliver the line clear and the replacement in separate
+        // PTY reads. Keep both cursor animation and damage at the last frame.
+        if term.readline_repainting(now)
+            && (self.view.cols, self.view.rows) == (term.columns(), term.screen_lines())
+            && std::ptr::eq(self.theme, motion.theme)
+        {
+            self.reset = false;
+            motion.active = true;
+            return;
+        }
         let old_head = self.head;
-        let next = View::sample(term, motion, now);
+        let layout = term.shell_layout();
+        let grid = layout.as_ref().unwrap_or_else(|| term.grid());
+        let next = View::sample(term, grid, motion, now);
         let rows = next.rows;
         let cols = next.cols;
         self.reset = !std::ptr::eq(self.theme, motion.theme)
             || (cols, rows) != (self.view.cols, self.view.rows);
         self.theme = motion.theme;
-        self.collect_damage(term, next);
+        self.collect_damage(term, next, layout.is_some() || self.reflowed);
+        self.reflowed = layout.is_some();
         // Navigation can arrive while PTY output is still pending. Only reuse
         // the GPU page if the saved snapshot matches the last submitted grid.
         let resident = !self.reset
             && self.head == old_head
             && motion.pending_page().is_some_and(|p| self.matches(p, next));
-        self.refresh_rows(term, next);
+        self.refresh_rows(layout.as_ref().unwrap_or_else(|| term.grid()), next);
         if !self.reset && (self.view.cursor != next.cursor || old_head != self.head) {
             self.cursor_damage(self.view, old_head);
             self.cursor_damage(next, self.head);
@@ -330,9 +475,10 @@ impl Screen {
         self.view = next;
     }
 
-    fn collect_damage<T: EventListener>(&mut self, term: &mut Term<T>, next: View) {
+    fn collect_damage<T: EventListener>(&mut self, term: &mut Term<T>, next: View, reflow: bool) {
         let (rows, cols) = (next.rows, next.cols);
-        let mut scan = self.reset
+        let mut scan = reflow
+            || self.reset
             || next.offset != self.view.offset
             || next.offset != term.grid().display_offset() as i32;
         match term.damage() {
@@ -385,13 +531,17 @@ impl Screen {
         }
     }
 
-    fn refresh_rows<T>(&mut self, term: &Term<T>, next: View) {
+    fn refresh_rows(&mut self, grid: &Grid<Cell>, next: View) {
         let (rows, cols) = (next.rows, next.cols);
         for b in &self.bounds {
-            let source = &term.grid()[Line(b.line as i32 - next.offset)][..];
+            let source = &grid[Line(b.line as i32 - next.offset)][..];
             let base = ((b.line + self.head) % (rows + 1)) * cols;
             // Overwriting either half of a double-width glyph can clear its neighbour.
-            let start = b.left.saturating_sub(1).min(cols);
+            let mut start = b.left.saturating_sub(1).min(cols);
+            // A combining mark may arrive one frame after a wide base character.
+            if start < cols && source[start].flags.contains(Flags::WIDE_CHAR_SPACER) {
+                start = start.saturating_sub(1);
+            }
             // Wrapping on the last row below a restricted scroll region can
             // move the cursor to column zero on that same line. Its damage hint
             // then omits the suffix written just before wrapping.
@@ -535,7 +685,7 @@ impl Screen {
         }
         let count = (self.view.rows + 1) * self.view.cols;
         cells.resize(HEADER + self.raw.len().max(self.active + count), [0; 2]);
-        if self.reset || updates >= 128 {
+        if self.reset || updates >= 8 {
             fonts.preload(
                 self.spans
                     .iter()
@@ -613,10 +763,32 @@ impl Screen {
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn uniform_block_checks_every_field() {
+    if !simd_available() {
+        return;
+    }
+    let mut block = [[65, 0x123456, 0xabcdef, 3]; 8];
+    // SAFETY: runtime feature check above.
+    unsafe {
+        assert!(uniform_block(&block, &block[0]));
+        for cell in 0..8 {
+            for field in 0..4 {
+                block[cell][field] ^= 1 << 31;
+                assert!(!uniform_block(&block, &block[0]));
+                block[cell][field] ^= 1 << 31;
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires fontconfig and CJK fonts"]
 fn batch_matches_scalar_in_first_use_order() {
     let mut raw = vec![[0x4e00, 0x123456, 0xabcdef, 3]; 32];
+    raw.extend([[0x4e00, 0x123456, 0xabcdef, 2]; 16]);
+    raw.extend([[0x4e00, 0x123456, 0xabcdee, 2]; 8]);
     // A change in any lane, including just the style, must break a run.
     for lane in 0..8 {
         let mut block = [[65, 1, 2, 0]; 8];

@@ -1,6 +1,7 @@
 // Four header records followed by one or two grids of packed cells.
 @group(0) @binding(0) var<storage, read> cells: array<vec2u>;
 @group(0) @binding(1) var<storage, read> atlas: array<u32>;
+@group(0) @binding(2) var<storage, read> colors: array<u32>;
 override cell_width: u32 = 10u;
 override cell_height: u32 = 22u;
 override naive_atlas: bool = false;
@@ -20,11 +21,20 @@ fn rgb(n: u32) -> vec3f {
     return vec3f((vec3u(n) >> vec3u(16, 8, 0)) & vec3u(255)) / 255.;
 }
 
-// Two true colours, four flag bits and the 12-bit atlas ID in 8 bytes.
+// Two true colours, three flag bits and the 13-bit atlas ID in 8 bytes.
 fn shade(cell: vec2u, local: vec2u) -> vec3f {
-    let slot = (cell.x >> 24u) | ((cell.y >> 16u) & 0xf00u);
-    let flags = cell.y >> 28u;
+    let slot = (cell.x >> 24u) | ((cell.y >> 16u) & 0x1f00u);
+    let flags = cell.y >> 29u;
     let x = local.x + (flags & 1u) * cell_width;
+    if slot < arrayLength(&colors) && colors[slot] != 0u {
+        let width = select(cell_width * 2u, cell_width, (colors[slot] >> 31u) != 0u);
+        let pixel = unpack4x8unorm(colors[(colors[slot] & 0x7fffffffu) + local.y * width + x]);
+        if ((flags & 2u) != 0u && local.y == cell_height * 19u / 22u) ||
+            ((flags & 4u) != 0u && local.y == cell_height / 2u) {
+            return rgb(cell.x);
+        }
+        return pixel.rgb + rgb(cell.y) * (1. - pixel.a);
+    }
     let stride = ((2u * cell_width + 3u) / 4u) * 4u;
     let pixel = (slot * cell_height + local.y) * stride + x;
     var a: f32;
@@ -34,9 +44,13 @@ fn shade(cell: vec2u, local: vec2u) -> vec3f {
         let samples = (atlas[pixel / 4u] >> ((pixel % 4u) * 8u)) & 255u;
         a = f32(samples) * .0625;
     }
+    if slot == 0u && (flags & 1u) != 0u {
+        let margin = min(local, vec2u(cell_width, cell_height) - local - 1u);
+        let inset = vec2u(max(1u, cell_width / 6u), cell_height / 5u);
+        a = select(0., 1., all(margin >= inset) && any(margin == inset));
+    }
     if (flags & 2u) != 0u && local.y == cell_height * 19u / 22u { a = 1.; }
-    if (flags & 4u) != 0u { a = min(1., a * 1.45); }
-    if (flags & 8u) != 0u && local.y == cell_height / 2u { a = 1.; }
+    if (flags & 4u) != 0u && local.y == cell_height / 2u { a = 1.; }
     return mix(rgb(cell.y), rgb(cell.x), a);
 }
 

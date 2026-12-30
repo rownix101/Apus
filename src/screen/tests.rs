@@ -9,13 +9,13 @@ use alacritty_terminal::{
 #[test]
 fn packed_cells_preserve_true_colour_slots_and_styles() {
     assert_eq!(size_of::<Packed>(), 8);
-    for id in 0..4096 {
+    for id in 0..8192 {
         for flags in 0..16 {
             let [a, b] = pack(id, [0, 0xff0180, 0x80feff, flags]);
             assert_eq!(a & 0xffffff, 0xff0180);
             assert_eq!(b & 0xffffff, 0x80feff);
-            assert_eq!((a >> 24) | ((b >> 16) & 0xf00), id);
-            assert_eq!(b >> 28, flags);
+            assert_eq!((a >> 24) | ((b >> 16) & 0x1f00), id);
+            assert_eq!(b >> 29, (flags & 3) | ((flags & 8) >> 1));
         }
     }
 }
@@ -284,4 +284,536 @@ fn reverse_selection_highlights_both_halves_and_restores_colours() {
     term.selection = None;
     screen.capture(&mut term, &mut motion, now);
     assert_eq!(screen.raw, original);
+}
+
+#[test]
+#[ignore = "CPU microbenchmark, run with --release and fontconfig"]
+fn bench_pack_cells() {
+    use std::hint::black_box;
+    let mut fonts = Fonts::new();
+    for name in [
+        "blank",
+        "mixed",
+        "ascii",
+        "cjk",
+        "lines",
+        "short",
+        "alternating",
+    ] {
+        let count = if name == "short" { 39 } else { 160 * 60 };
+        let raw: Vec<Word> = (0..count)
+            .map(|i| {
+                let ascii = 33 + i % 94;
+                let c = match name {
+                    "cjk" => 0x4e00 + i % 120,
+                    "lines" => 0x2500,
+                    "alternating" => 65 + (i / 8) % 2,
+                    "ascii" => ascii,
+                    "mixed" if i % 160 < 55 => ascii,
+                    "short" if i < 11 => ascii,
+                    _ => 32,
+                };
+                [c, 0x123456, 0xabcdef, 0]
+            })
+            .collect();
+        let mut out = vec![[0; 2]; raw.len()];
+        pack_cells(&mut fonts, &raw, &mut out);
+        let rounds = 2_000_000 / raw.len();
+        let mut samples = [0.; 15];
+        for sample in &mut samples {
+            let start = Instant::now();
+            for _ in 0..rounds {
+                pack_cells(&mut fonts, black_box(&raw), black_box(&mut out));
+            }
+            *sample = start.elapsed().as_nanos() as f64 / (rounds * raw.len()) as f64;
+        }
+        samples.sort_by(f64::total_cmp);
+        eprintln!("{name:8} {:.3} ns/cell", samples[7]);
+    }
+}
+
+#[test]
+fn combining_input_preserves_grid_width_and_original_marks() {
+    let mut term = Term::new(Default::default(), &TermSize::new(16, 2), VoidListener);
+    let mut parser: Processor = Default::default();
+    let mut screen = Screen::default();
+    let mut motion = Motion::default();
+    let now = Instant::now();
+    for text in [
+        "e",
+        "\u{301}",
+        "か",
+        "\u{3099}",
+        "😀",
+        "\u{fe0f}\u{200d}",
+        "Z",
+    ] {
+        parser.advance(&mut term, text.as_bytes());
+        screen.capture(&mut term, &mut motion, now);
+        let full = snapshot(&term, &mut motion, now);
+        assert_eq!(&screen.raw[..32], &full[META..]);
+    }
+    assert_eq!(
+        term.grid()[Line(0)][alacritty_terminal::index::Column(0)].zerowidth(),
+        Some(&['\u{301}'][..])
+    );
+    for (i, c) in "éがが😀😀Z".chars().enumerate() {
+        assert_eq!(crate::font::resolve(screen.raw[i][0]).0, c);
+    }
+    assert_eq!(term.grid().cursor.point.column.0, 6);
+}
+
+#[test]
+fn excessive_marks_do_not_advance_or_overwrite_the_next_cell() {
+    let mut term = Term::new(Default::default(), &TermSize::new(4, 2), VoidListener);
+    let mut parser: Processor = Default::default();
+    parser.advance(
+        &mut term,
+        format!("a{}Z", "\u{301}".repeat(8192)).as_bytes(),
+    );
+    let raw = snapshot(&term, &mut Motion::default(), Instant::now());
+    assert_eq!(crate::font::resolve(raw[META][0]).0, 'á');
+    assert_eq!(raw[META + 1][0], 'Z' as u32);
+}
+
+#[test]
+#[ignore = "requires Noto Color Emoji"]
+fn family_flag_and_skin_tone_survive_incremental_input() {
+    for text in ["👨‍👩‍👧‍👦", "🇨🇳", "👍🏽", "👩‍💻"] {
+        let mut term = Term::new(Default::default(), &TermSize::new(20, 2), VoidListener);
+        let mut parser: Processor = Default::default();
+        let mut screen = Screen::default();
+        let mut motion = Motion::default();
+        let mut fonts = Fonts::new();
+        let now = Instant::now();
+        for c in text.chars() {
+            parser.advance(&mut term, c.to_string().as_bytes());
+            screen.capture(&mut term, &mut motion, now);
+            assert_eq!(
+                &screen.raw[..40],
+                &snapshot(&term, &mut motion, now)[META..],
+                "{text} after {c}"
+            );
+            let id = fonts.glyph_slot(screen.raw[0][0]);
+            assert!(
+                id != 0 && fonts.colors.get(id as usize).is_some_and(|&v| v != 0),
+                "{text} after {c}"
+            );
+        }
+        assert_eq!(
+            crate::font::resolve(screen.raw[0][0]).1.as_deref(),
+            Some(text)
+        );
+        assert_eq!(screen.raw[0][0], screen.raw[1][0]);
+        assert_eq!(screen.raw[1][3] & 1, 1);
+        parser.advance(&mut term, b"\rX");
+        screen.capture(&mut term, &mut motion, now);
+        assert_eq!(
+            &screen.raw[..40],
+            &snapshot(&term, &mut motion, now)[META..]
+        );
+    }
+}
+
+#[test]
+fn emoji_occupies_two_columns_and_copies_original_input() {
+    use alacritty_terminal::index::{Column, Point};
+    for text in ["👨‍👩‍👧‍👦", "🇨🇳", "👍🏽", "👩‍💻", "❤️", "1️⃣", "🏳️‍🌈", "👩🏽‍💻"]
+    {
+        let mut term = Term::new(Default::default(), &TermSize::new(12, 2), VoidListener);
+        let mut parser: Processor = Default::default();
+        for byte in text.as_bytes() {
+            parser.advance(&mut term, std::slice::from_ref(byte));
+        }
+        assert_eq!(
+            term.grid().cursor.point,
+            Point::new(Line(0), Column(2)),
+            "{text}"
+        );
+        assert_eq!(
+            term.bounds_to_string(
+                Point::new(Line(0), Column(0)),
+                Point::new(Line(0), Column(1))
+            ),
+            text
+        );
+        parser.advance(&mut term, b"X");
+        assert_eq!(term.grid()[Line(0)][Column(2)].c, 'X');
+        parser.advance(&mut term, b"\x08\x08\x08Y");
+        assert_eq!(term.grid()[Line(0)][Column(0)].c, 'Y');
+        assert!(term.grid()[Line(0)][Column(0)].zerowidth().is_none());
+        assert!(
+            !term.grid()[Line(0)][Column(1)]
+                .flags
+                .contains(Flags::WIDE_CHAR_SPACER)
+        );
+    }
+}
+
+#[test]
+fn emoji_continuations_precede_pending_wrap() {
+    use alacritty_terminal::index::{Column, Point};
+    for text in ["👨‍👩‍👧‍👦", "🇨🇳", "👍🏽", "❤️"] {
+        for (prefix, line, col) in [("ab", 0, 2), ("abc", 1, 0)] {
+            let mut term = Term::new(Default::default(), &TermSize::new(4, 3), VoidListener);
+            let mut parser: Processor = Default::default();
+            parser.advance(&mut term, format!("{prefix}{text}Z").as_bytes());
+            assert_eq!(
+                term.bounds_to_string(
+                    Point::new(Line(line), Column(col)),
+                    Point::new(Line(line), Column(col + 1))
+                ),
+                text,
+                "{prefix}{text}"
+            );
+            assert_eq!(
+                term.grid()[Line(1)][Column(if col == 2 { 0 } else { 2 })].c,
+                'Z'
+            );
+        }
+    }
+}
+
+#[test]
+fn fish_repaint_uses_component_columns_without_inserting_spaces() {
+    use alacritty_terminal::index::{Column, Point};
+    let config = Config {
+        shell_width: alacritty_terminal::term::ShellWidth::Fish,
+        ..Default::default()
+    };
+    let mut term = Term::new(config, &TermSize::new(80, 3), VoidListener);
+    let mut parser: Processor = Default::default();
+    let family = "👨‍👩‍👧‍👦";
+    // Actual fish 4.9 output for a two-column prompt and a single IME commit.
+    parser.advance(
+        &mut term,
+        format!("\x1b[?2004h> \x1b[K\r\x1b[2C{family}\r\x1b[10C\x1b[8D{family}\r\x1b[10C")
+            .as_bytes(),
+    );
+    assert_eq!(term.grid().cursor.point.column, Column(4));
+    parser.advance(&mut term, b"x\r\x1b[11C");
+    assert_eq!(term.grid().cursor.point.column, Column(5));
+    assert_eq!(term.grid()[Line(0)][Column(4)].c, 'x');
+    parser.advance(
+        &mut term,
+        format!("  {family}\r\x1b[21C\x1b[8D{family}\r\x1b[21C!\r\x1b[22C").as_bytes(),
+    );
+    assert_eq!(term.grid().cursor.point.column, Column(10));
+    assert_eq!(
+        term.bounds_to_string(
+            Point::new(Line(0), Column(0)),
+            Point::new(Line(0), Column(9))
+        ),
+        format!("> {family}x  {family}!")
+    );
+    parser.advance(&mut term, b"\x1b[?2004l\r\x1b[22C");
+    assert_eq!(term.grid().cursor.point.column, Column(22));
+}
+
+#[test]
+fn fish_backspace_erases_joined_components_before_prompt() {
+    use alacritty_terminal::index::{Column, Point};
+    let config = Config {
+        shell_width: alacritty_terminal::term::ShellWidth::Fish,
+        ..Default::default()
+    };
+    let mut term = Term::new(config, &TermSize::new(80, 3), VoidListener);
+    let mut parser: Processor = Default::default();
+    parser.advance(&mut term, "\x1b[?2004h> 👨‍👩‍👧‍👦\r\x1b[10C".as_bytes());
+    for (col, prefix) in [(8, "👨‍👩‍👧"), (6, "👨‍👩"), (4, "👨"), (2, "")] {
+        parser.advance(&mut term, format!("\x1b[2D\x1b[K\r\x1b[{col}C").as_bytes());
+        assert_eq!(
+            term.grid().cursor.point.column,
+            Column(if col == 2 { 2 } else { 4 })
+        );
+        assert_eq!(
+            term.bounds_to_string(
+                Point::new(Line(0), Column(0)),
+                Point::new(Line(0), Column(3))
+            ),
+            format!("> {prefix}").trim_end()
+        );
+    }
+}
+
+#[test]
+fn fish_cursor_translation_does_not_affect_other_shells_or_alt_screen() {
+    use alacritty_terminal::index::Column;
+    for (fish, mode) in [
+        (false, "\x1b[?2004h"),
+        (true, "\x1b[?2004h\x1b[?1049h"),
+        (true, ""),
+    ] {
+        let config = Config {
+            shell_width: if fish {
+                alacritty_terminal::term::ShellWidth::Fish
+            } else {
+                alacritty_terminal::term::ShellWidth::Native
+            },
+            ..Default::default()
+        };
+        let mut term = Term::new(config, &TermSize::new(80, 3), VoidListener);
+        let mut parser: Processor = Default::default();
+        parser.advance(&mut term, format!("{mode}> 👨‍👩‍👧‍👦\r\x1b[10C").as_bytes());
+        assert_eq!(term.grid().cursor.point.column, Column(10));
+    }
+}
+
+#[test]
+fn zle_paste_redraw_and_erase_preserve_the_prefix() {
+    use alacritty_terminal::index::{Column, Point};
+    for (emoji, width) in [
+        ("👩🏽‍💻", 6),
+        ("👨‍👩‍👧‍👦", 8),
+        ("❤️", 1),
+        ("1️⃣", 1),
+        ("👍🏽", 4),
+        ("🇨🇳", 2),
+        ("🏳️‍🌈", 3),
+    ] {
+        let config = Config {
+            shell_width: alacritty_terminal::term::ShellWidth::Posix,
+            ..Default::default()
+        };
+        let mut term = Term::new(config, &TermSize::new(80, 3), VoidListener);
+        let mut parser: Processor = Default::default();
+        let input = format!(
+            "\x1b[?2004h> echo 中{emoji}\x1b[{}Decho\x1b[{}C",
+            width + 7,
+            width + 3
+        );
+        parser.advance(&mut term, input.as_bytes());
+        assert_eq!(term.grid().cursor.point.column, Column(11), "{emoji}");
+        let line = |term: &Term<VoidListener>| {
+            term.bounds_to_string(
+                Point::new(Line(0), Column(0)),
+                Point::new(Line(0), Column(16)),
+            )
+        };
+        assert_eq!(line(&term), format!("> echo 中{emoji}"));
+        let bs = "\x08".repeat(width);
+        parser.advance(
+            &mut term,
+            format!("{bs}{}{bs}", " ".repeat(width)).as_bytes(),
+        );
+        assert_eq!(term.grid().cursor.point.column, Column(9), "{emoji}");
+        assert_eq!(line(&term), "> echo 中", "{emoji}");
+    }
+}
+
+#[test]
+fn readline_repeated_paste_reuses_the_highlighted_cells() {
+    use alacritty_terminal::index::{Column, Point};
+    for (text, width) in [("👨‍👩‍👧‍👦", 8), ("👩🏽‍💻", 6), ("❤️", 1), ("1️⃣", 1), ("a👨‍👩‍👧‍👦b", 10)]
+    {
+        let config = Config {
+            shell_width: alacritty_terminal::term::ShellWidth::Readline,
+            ..Default::default()
+        };
+        let mut term = Term::new(config, &TermSize::new(80, 3), VoidListener);
+        let mut parser: Processor = Default::default();
+        let prompt = "[rownix@cachyos-x8664 Apus]$ ";
+        let first = format!("\x1b[?2004h{prompt}\x1b[7m{text}\x1b[27m");
+        parser.advance(&mut term, first.as_bytes());
+        let repeat = format!(
+            "{}\x1b[{width}@{text}{}",
+            "\x08".repeat(width),
+            "\x1b[C".repeat(width)
+        );
+        for count in 2..=3 {
+            for byte in repeat.bytes() {
+                parser.advance(&mut term, &[byte]);
+            }
+            let expected = format!("{prompt}{}", text.repeat(count));
+            assert_eq!(
+                term.bounds_to_string(
+                    Point::new(Line(0), Column(0)),
+                    Point::new(Line(0), Column(79))
+                ),
+                expected
+            );
+            assert_eq!(
+                term.grid().cursor.point.column.0,
+                unicode_width::UnicodeWidthStr::width(expected.as_str())
+            );
+        }
+    }
+}
+
+#[test]
+fn readline_split_redraw_does_not_flash_a_blank_prompt() {
+    use std::time::Duration;
+    let config = Config {
+        shell_width: alacritty_terminal::term::ShellWidth::Readline,
+        ..Default::default()
+    };
+    let mut term = Term::new(config, &TermSize::new(80, 3), VoidListener);
+    let mut parser: Processor = Default::default();
+    let mut motion = Motion::default();
+    let mut screen = Screen::default();
+    parser.advance(&mut term, b"\x1b[?2004h> abcdef");
+    screen.capture(&mut term, &mut motion, Instant::now());
+    for len in (0..6).rev() {
+        let cursor = screen.view.cursor;
+        let before = screen.raw.clone();
+        parser.advance(&mut term, b"\r\x1b[K\r");
+        let now = Instant::now();
+        screen.capture(&mut term, &mut motion, now);
+        assert!(motion.active);
+        assert_eq!(screen.raw, before);
+        assert_eq!(screen.view.cursor, cursor);
+        parser.advance(&mut term, &b"> abcdef"[..2 + len]);
+        screen.capture(&mut term, &mut motion, now);
+        assert_eq!(screen.raw[2 + len][0], ' ' as u32);
+        assert_eq!(screen.raw[0][0], '>' as u32);
+    }
+    parser.advance(&mut term, b"\r\x1b[K\r");
+    screen.capture(
+        &mut term,
+        &mut motion,
+        Instant::now() + Duration::from_millis(20),
+    );
+    assert_eq!(screen.raw[0][0], ' ' as u32);
+}
+
+#[test]
+fn shell_reflow_fills_the_window_and_keeps_history_and_selection() {
+    use alacritty_terminal::{
+        index::{Column, Point, Side},
+        selection::{Selection, SelectionType},
+        term::ShellWidth,
+    };
+    let family = "👨‍👩‍👧‍👦";
+    for cols in [99, 100, 101] {
+        for count in [13, 49, 50, 53, 92, 120] {
+            let config = Config {
+                shell_width: ShellWidth::Fish,
+                ..Default::default()
+            };
+            let mut term = Term::new(config, &TermSize::new(cols, 18), VoidListener);
+            let mut parser: Processor = Default::default();
+            parser.advance(&mut term, b"history\r\n\x1b[?2004h> ");
+            let mut echo = String::new();
+            let mut column = 2;
+            for _ in 0..count {
+                for c in family.chars() {
+                    if c == '\u{200d}' {
+                        if column != cols {
+                            echo.push(c);
+                        }
+                        continue;
+                    }
+                    if column + 2 > cols {
+                        if column < cols {
+                            echo.push_str("\r\n");
+                        }
+                        column = 0;
+                    }
+                    echo.push(c);
+                    column += 2;
+                }
+            }
+            for byte in echo.as_bytes() {
+                parser.advance(&mut term, std::slice::from_ref(byte));
+            }
+            let grid = term.shell_layout().unwrap();
+            let per_line = cols / 2;
+            let end = Point::new(
+                Line(1 + ((count + 1) / per_line) as i32),
+                Column((count + 1) % per_line * 2),
+            );
+            if cols % 2 == 0 || end.column.0 != 0 {
+                assert_eq!(grid.cursor.point, end, "{cols} {count}");
+            }
+            assert_eq!(grid[Line(0)][Column(0)].c, 'h');
+            for i in 1..=count {
+                let point = Point::new(Line(1 + (i / per_line) as i32), Column((i % per_line) * 2));
+                assert_eq!(grid[point].c, '👨', "{cols} {count} {i}");
+                assert_eq!(
+                    grid[point].zerowidth().unwrap(),
+                    family.chars().skip(1).collect::<Vec<_>>()
+                );
+            }
+            let mut sel = Selection::new(
+                SelectionType::Simple,
+                Point::new(Line(1), Column(2)),
+                Side::Left,
+            );
+            let last = Point::new(
+                Line(1 + (count / per_line) as i32),
+                Column(count % per_line * 2 + 1),
+            );
+            sel.update(last, Side::Right);
+            term.selection = Some(sel);
+            assert_eq!(
+                term.selection_to_string().unwrap(),
+                family.repeat(count),
+                "{cols} {count}"
+            );
+        }
+    }
+}
+
+#[test]
+fn zle_repaint_at_column_zero_keeps_the_family_prefix() {
+    use alacritty_terminal::{
+        index::{Column, Point},
+        term::ShellWidth,
+    };
+    let config = Config {
+        shell_width: ShellWidth::Posix,
+        ..Default::default()
+    };
+    let mut term = Term::new(config, &TermSize::new(100, 26), VoidListener);
+    let mut parser: Processor = Default::default();
+    let family = "👨‍👩‍👧‍👦";
+    parser.advance(&mut term, b"\x1b[?2004h> ");
+    for n in 1..=245 {
+        // Captured ZLE syntax highlighting repaints the last component
+        // with CR if it starts a wrapped row, or two backspaces otherwise.
+        if n > 1 {
+            let motion = if (2 + (n - 1) * 8) % 100 == 2 {
+                "\r"
+            } else {
+                "\x08\x08"
+            };
+            parser.advance(&mut term, format!("{motion}\x1b[1m\x1b[31m👦").as_bytes());
+        }
+        parser.advance(&mut term, family.as_bytes());
+        let layout = term.shell_layout();
+        let grid = layout.as_ref().unwrap_or_else(|| term.grid());
+        let p = Point::new(Line((n / 50) as i32), Column(n % 50 * 2));
+        assert_eq!(grid[p].c, '👨', "{n}");
+        if n > 1 {
+            let last = Point::new(Line(((n - 1) / 50) as i32), Column((n - 1) % 50 * 2));
+            assert_eq!(grid[last].c, '👨', "{n}");
+            assert_eq!(grid[last].zerowidth().unwrap().len(), 6, "{n}");
+        }
+        assert_eq!(
+            grid.cursor.point,
+            Point::new(Line(((n + 1) / 50) as i32), Column((n + 1) % 50 * 2)),
+            "{n}"
+        );
+    }
+}
+
+#[test]
+fn repeated_sequences_keep_distinct_skin_tones_on_cache_collisions() {
+    use alacritty_terminal::index::Column;
+    // Same base, length and final scalar, different intermediate modifiers.
+    let mut term = Term::new(Default::default(), &TermSize::new(12, 2), VoidListener);
+    let mut parser: Processor = Default::default();
+    let mut ids = Vec::new();
+    for text in ["👩🏻‍💻", "👩🏻‍💻", "👩🏽‍💻", "👩🏿‍💻", "👩🏻‍💻"]
+    {
+        parser.advance(&mut term, b"\r");
+        parser.advance(&mut term, text.as_bytes());
+        let id = display_char(&term.grid()[Line(0)][Column(0)]);
+        assert_eq!(crate::font::resolve(id).1.as_deref(), Some(text));
+        assert_eq!(term.grid().cursor.point.column, Column(2));
+        ids.push(id);
+    }
+    assert_eq!(ids[0], ids[1]);
+    assert_eq!(ids[0], ids[4]);
+    assert_ne!(ids[0], ids[2]);
 }

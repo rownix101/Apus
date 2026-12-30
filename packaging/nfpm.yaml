@@ -12,6 +12,10 @@ contents:
     dst: /usr/bin/apus
     file_info:
       mode: 0755
+  - src: vendor/alacritty_terminal/LICENSE-APACHE
+    dst: /usr/share/licenses/apus/alacritty_terminal/LICENSE-APACHE
+  - src: vendor/alacritty_terminal/APUS.md
+    dst: /usr/share/licenses/apus/alacritty_terminal/APUS.md
   - src: icons/apus.desktop
     dst: /usr/share/applications/apus.desktop
   - src: icons/apus.svg

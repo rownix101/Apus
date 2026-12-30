@@ -1,9 +1,12 @@
 mod bar;
 mod command;
+mod control;
 use apus::theme::{THEMES, Theme};
 use command::Command;
+mod keyboard;
 mod layout;
 mod pointer;
+mod shell;
 mod window;
 
 use apus::{CELL_HEIGHT, CELL_WIDTH, CellSize, motion};
@@ -39,7 +42,11 @@ use winit::{
 };
 
 type Point = PhysicalPosition<f64>;
-type Events = EventLoopProxy<(Id, Event)>;
+enum UserEvent {
+    Terminal(Id, Event),
+    Control(control::Request),
+}
+type Events = EventLoopProxy<UserEvent>;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Size(usize, usize, CellSize);
@@ -85,10 +92,11 @@ impl EventListener for Proxy {
         if matches!(event, Event::Wakeup) && self.wakeups.fetch_add(1, Ordering::Relaxed) != 0 {
             return;
         }
-        let _ = self.events.send_event((self.id, event));
+        let _ = self.events.send_event(UserEvent::Terminal(self.id, event));
     }
 }
 struct Session {
+    _hooks: Option<tempfile::TempDir>,
     window: Arc<Window>,
     title: String,
     size: Size,
@@ -175,40 +183,17 @@ impl Session {
     }
     fn keyboard(&mut self, event: KeyEvent) {
         use NamedKey::*;
-        let shift = self.mods.shift_key();
-        let ctrl = self.mods.control_key();
-        let app = self.term.lock().mode().contains(TermMode::APP_CURSOR);
-        let arrow = |ch| format!("\x1b{}{}", if app { 'O' } else { '[' }, ch);
-        let text = match event.logical_key.as_ref() {
-            Key::Named(k) => match k {
-                Enter => "\r".into(),
-                Backspace => "\x7f".into(),
-                Escape => "\x1b".into(),
-                Space if ctrl => "\0".into(),
-                Space => " ".into(),
-                Tab if shift => "\x1b[Z".into(),
-                Tab => "\t".into(),
-                ArrowUp => arrow('A'),
-                ArrowDown => arrow('B'),
-                ArrowRight => arrow('C'),
-                ArrowLeft => arrow('D'),
-                Home => arrow('H'),
-                End => arrow('F'),
-                Delete => "\x1b[3~".into(),
-                Insert => "\x1b[2~".into(),
-                PageUp if shift => return self.scroll(Scroll::PageUp),
-                PageDown if shift => return self.scroll(Scroll::PageDown),
-                PageUp => "\x1b[5~".into(),
-                PageDown => "\x1b[6~".into(),
-                _ => return,
-            },
-            Key::Character(c) if ctrl && c.len() == 1 => {
-                ((c.as_bytes()[0] & 31) as char).to_string()
+        let key = event.logical_key.as_ref();
+        if self.mods.shift_key() {
+            match key {
+                Key::Named(PageUp) => return self.scroll(Scroll::PageUp),
+                Key::Named(PageDown) => return self.scroll(Scroll::PageDown),
+                _ => {}
             }
-            _ => match event.text {
-                Some(t) => t.to_string(),
-                None => return,
-            },
+        }
+        let app = self.term.lock().mode().contains(TermMode::APP_CURSOR);
+        let Some(text) = keyboard::encode(key, event.text.as_deref(), self.mods, app) else {
+            return;
         };
         if matches!(
             event.logical_key.as_ref(),
@@ -219,26 +204,68 @@ impl Session {
         } else {
             self.scroll(Scroll::Bottom);
         }
-        self.write(if self.mods.alt_key() {
-            format!("\x1b{text}")
-        } else {
-            text
-        });
+        self.write(text);
     }
-    fn new(window: Arc<Window>, proxy: Proxy, size: Size, initial: bool) -> std::io::Result<Self> {
-        let term = Arc::new(FairMutex::new(Term::new(
-            Default::default(),
-            &size,
-            proxy.clone(),
-        )));
+    fn new(
+        window: Arc<Window>,
+        proxy: Proxy,
+        size: Size,
+        initial: bool,
+        control: Option<&tempfile::TempDir>,
+    ) -> std::io::Result<Self> {
+        let mut args = initial
+            .then(|| std::env::args().skip(1))
+            .into_iter()
+            .flatten();
+        let program = args.next();
+        let args: Vec<_> = args.collect();
+        let shell = program.clone().or_else(|| std::env::var("SHELL").ok());
+        let fish = shell
+            .as_deref()
+            .is_some_and(|path| std::path::Path::new(path).ends_with("fish"));
+        let interactive_shell = shell
+            .as_deref()
+            .is_some_and(|s| matches!(s.rsplit('/').next(), Some("bash" | "zsh" | "fish")));
+        let config = alacritty_terminal::term::Config {
+            shell_width: if fish {
+                alacritty_terminal::term::ShellWidth::Fish
+            } else {
+                alacritty_terminal::term::ShellWidth::Native
+            },
+            ..Default::default()
+        };
+        let term = Arc::new(FairMutex::new(Term::new(config, &size, proxy.clone())));
         let mut options = tty::Options::default();
         options.env.insert("TERM".into(), "xterm-256color".into());
         options.env.insert("COLORTERM".into(), "truecolor".into());
-        let mut args = std::env::args().skip(1);
-        if initial && let Some(program) = args.next() {
-            options.shell = Some(tty::Shell::new(program, args.collect()))
+        options.env.insert("APUS_PANE".into(), proxy.id.to_string());
+        let socket = control
+            .map(|dir| dir.path().join("control"))
+            .unwrap_or_default();
+        options
+            .env
+            .insert("APUS_SOCKET".into(), socket.to_string_lossy().into_owned());
+        let hooks = if interactive_shell {
+            shell::install(&mut options.env)
+                .map_err(|err| eprintln!("Apus: shell integration: {err}"))
+                .ok()
+        } else {
+            None
+        };
+        if fish && (hooks.is_none() || args.iter().any(|s| s == "--no-config" || s == "-N")) {
+            // Queue before any explicit -C options so those can override our presets.
+            let init = ["-C".to_owned(), include_str!("emoji.fish").to_owned()];
+            options.shell = Some(tty::Shell::new(
+                shell.unwrap(),
+                init.into_iter().chain(args).collect(),
+            ));
+        } else if let Some(program) = program {
+            options.shell = Some(tty::Shell::new(program, args))
         }
         let pty = tty::new(&options, size.pty(), 0)?;
+        if interactive_shell {
+            term.lock().track_shell(pty.file().try_clone()?);
+        }
         let io = alacritty_terminal::event_loop::EventLoop::new(
             term.clone(),
             proxy.clone(),
@@ -250,6 +277,7 @@ impl Session {
         io.spawn();
         window.request_redraw();
         Ok(Self {
+            _hooks: hooks,
             window,
             term,
             tx,
@@ -281,7 +309,8 @@ struct Frame {
     zoom_delta: f64,
     command: Option<Command>,
     window: Arc<Window>,
-    gpu: window::Gpu,
+    gpu: Option<window::Gpu>,
+    retry_after: Option<Instant>,
     tabs: Tabs,
     size: PhysicalSize<u32>,
     panes: Vec<Pane>,
@@ -307,14 +336,16 @@ impl Frame {
         }
         let window = Arc::new(el.create_window(attrs)?);
         window.set_ime_allowed(true);
-        let gpu = pollster::block_on(window::Gpu::new(window.clone()));
+        let gpu =
+            pollster::block_on(window::Gpu::new(window.clone())).expect("Vulkan device required");
         Ok(Self {
             cell: Default::default(),
             zoom_delta: 0.,
             command: None,
-            size: window.inner_size(),
+            size: gpu.size(),
             window,
-            gpu,
+            gpu: Some(gpu),
+            retry_after: None,
             tabs: Default::default(),
             panes: vec![],
             mods: Default::default(),
@@ -399,6 +430,34 @@ impl Frame {
             .set_title(if title.is_empty() { "Apus" } else { title });
     }
     fn draw(&mut self, sessions: &mut HashMap<Id, Session>, current: &'static Theme) {
+        if self.gpu.as_ref().is_none_or(window::Gpu::lost) {
+            if self.retry_after.is_some_and(|t| Instant::now() < t) {
+                return;
+            }
+            // Drop the previous swapchain and drain its submission thread before
+            // configuring a new surface for the same native window.
+            self.gpu = None;
+            match pollster::block_on(window::Gpu::new(self.window.clone())) {
+                Ok(gpu) => {
+                    self.size = gpu.size();
+                    self.gpu = Some(gpu);
+                    self.retry_after = None;
+                    self.sync(sessions);
+                }
+                Err(error) => {
+                    eprintln!("Apus GPU recovery failed: {error}");
+                    self.retry_after = Some(Instant::now() + std::time::Duration::from_secs(1));
+                    let window = Arc::downgrade(&self.window);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        if let Some(window) = window.upgrade() {
+                            window.request_redraw();
+                        }
+                    });
+                    return;
+                }
+            }
+        }
         let theme = self.command.as_ref().map_or(current, |c| c.selected);
         let labels = Labels::build(
             &self.tabs,
@@ -416,7 +475,10 @@ impl Frame {
                 }
             },
         );
-        self.gpu.draw(&self.window, labels, &self.panes, sessions)
+        self.gpu
+            .as_mut()
+            .unwrap()
+            .draw(&self.window, labels, &self.panes, sessions)
     }
     fn pointer(&mut self, mut event: WindowEvent, sessions: &mut HashMap<Id, Session>) {
         let p = match &event {
@@ -481,6 +543,7 @@ enum Destination {
     Cancel,
 }
 struct App {
+    control: Option<tempfile::TempDir>,
     // X11 requires the clipboard owner to stay alive after copying.
     clipboard: Option<arboard::Clipboard>,
     theme: &'static Theme,
@@ -499,6 +562,14 @@ impl App {
         wid
     }
     fn new_tab(&mut self, wid: WindowId) {
+        if let Err(e) = self.open_shell(wid, Place::Bar(usize::MAX)) {
+            if self.sessions.is_empty() {
+                panic!("Cannot start terminal: {e}");
+            }
+            eprintln!("Cannot start tab: {e}");
+        }
+    }
+    fn open_shell(&mut self, wid: WindowId, place: Place) -> std::io::Result<()> {
         let f = self.frames.get_mut(&wid).unwrap();
         let id = self.next;
         self.next += 1;
@@ -509,19 +580,37 @@ impl App {
         };
         let body = single_body(f.size.width, f.size.height);
         let size = Size::from(PhysicalSize::new(body.width, body.height), f.cell);
-        let session = match Session::new(f.window.clone(), proxy, size, id == 1) {
-            Ok(s) => s,
-            Err(e) => {
-                if id == 1 {
-                    panic!("Cannot start terminal: {e}")
-                }
-                eprintln!("Cannot start tab: {e}");
-                return;
-            }
-        };
+        let session = Session::new(
+            f.window.clone(),
+            proxy,
+            size,
+            id == 1,
+            self.control.as_ref(),
+        )?;
         self.sessions.insert(id, session);
-        f.tabs.put(Tab::single(id), Place::Bar(f.tabs.list.len()));
+        f.tabs.put(Tab::single(id), place);
         f.sync(&mut self.sessions);
+        Ok(())
+    }
+    fn control(&mut self, id: Id, action: control::Action) -> std::io::Result<()> {
+        let wid = self
+            .sessions
+            .get(&id)
+            .ok_or_else(|| std::io::Error::other("pane closed"))?
+            .window
+            .id();
+        match action {
+            control::Action::Theme(theme) => self.set_theme(wid, theme),
+            control::Action::Tab | control::Action::Split(_) => {
+                self.cancel();
+                let place = if let control::Action::Split(side) = action {
+                    Place::Split(id, side)
+                } else {
+                    Place::Bar(usize::MAX)
+                };
+                self.open_shell(wid, place)
+            }
+        }
     }
     fn refresh(&mut self, el: &ActiveEventLoop, wid: WindowId) {
         let f = self.frames.get_mut(&wid).unwrap();
@@ -685,14 +774,19 @@ impl App {
         }
     }
     fn apply_theme(&mut self, wid: WindowId, theme: &'static Theme) {
+        if let Err(err) = self.set_theme(wid, theme) {
+            eprintln!("Apus: {err}");
+        }
+    }
+    fn set_theme(&mut self, wid: WindowId, theme: &'static Theme) -> std::io::Result<()> {
         self.frames.get_mut(&wid).unwrap().command = None;
         self.theme = theme;
-        if let Err(err) = command::save(theme) {
-            eprintln!("Apus: could not save theme: {err}");
-        }
         for f in self.frames.values() {
             f.window.request_redraw();
         }
+        command::save(theme).map_err(|e| {
+            std::io::Error::other(format!("theme applied but could not be saved: {e}"))
+        })
     }
 
     fn key(&mut self, el: &ActiveEventLoop, wid: WindowId, event: KeyEvent) {
@@ -721,6 +815,14 @@ impl App {
             self.cancel();
             return;
         }
+        if let Some(index) = keyboard::tab_index(event.physical_key, f.mods) {
+            if !event.repeat && index < f.tabs.list.len() && index != f.tabs.active {
+                f.tabs.active = index;
+                f.sync(&mut self.sessions);
+                self.cancel();
+            }
+            return;
+        }
         if f.mods.control_key()
             && let PhysicalKey::Code(code) = event.physical_key
         {
@@ -742,6 +844,27 @@ impl App {
                         if let Err(err) = result {
                             eprintln!("Apus: could not copy selection: {err}");
                         }
+                    }
+                    return;
+                }
+                KeyCode::KeyV if f.mods.shift_key() => {
+                    let clipboard = match &mut self.clipboard {
+                        Some(c) => Ok(c),
+                        None => arboard::Clipboard::new().map(|c| self.clipboard.insert(c)),
+                    };
+                    match clipboard.and_then(|c| c.get_text()) {
+                        Ok(text) if !text.is_empty() => {
+                            let session = self.sessions.get_mut(&id).unwrap();
+                            let bracketed = session
+                                .term
+                                .lock()
+                                .mode()
+                                .contains(TermMode::BRACKETED_PASTE);
+                            session.scroll(Scroll::Bottom);
+                            session.write(keyboard::paste(&text, bracketed));
+                        }
+                        Err(err) => eprintln!("Apus: could not paste: {err}"),
+                        _ => {}
                     }
                     return;
                 }
@@ -791,14 +914,21 @@ impl App {
         s.keyboard(event)
     }
 }
-impl ApplicationHandler<(Id, Event)> for App {
+impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.frames.is_empty() {
             let wid = self.add(Frame::new(el, None).unwrap());
             self.new_tab(wid)
         }
     }
-    fn user_event(&mut self, el: &ActiveEventLoop, (id, event): (Id, Event)) {
+    fn user_event(&mut self, el: &ActiveEventLoop, event: UserEvent) {
+        let (id, event) = match event {
+            UserEvent::Terminal(id, event) => (id, event),
+            UserEvent::Control(req) => {
+                let _ = req.reply.send(self.control(req.id, req.action));
+                return;
+            }
+        };
         let Some(s) = self.sessions.get_mut(&id) else {
             return;
         };
@@ -835,10 +965,14 @@ impl ApplicationHandler<(Id, Event)> for App {
                 self.frames.get_mut(&wid).unwrap().tabs.list.clear();
                 self.refresh(el, wid);
             }
-            WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
-                f.size = size;
-                f.gpu.resize(size.width, size.height);
-                f.sync(&mut self.sessions);
+            WindowEvent::Resized(size) => {
+                // Keep pane, PTY and scissor bounds in the same space as the surface.
+                if let Some(gpu) = f.gpu.as_mut().filter(|g| !g.lost())
+                    && let Some(size) = gpu.resize(size)
+                {
+                    f.size = size;
+                    f.sync(&mut self.sessions);
+                }
             }
             WindowEvent::RedrawRequested => f.draw(&mut self.sessions, self.theme),
             WindowEvent::ModifiersChanged(m) => {
@@ -939,6 +1073,9 @@ impl ApplicationHandler<(Id, Event)> for App {
                     MouseScrollDelta::LineDelta(_, y) => y as f64,
                     MouseScrollDelta::PixelDelta(p) => p.y / 60.,
                 };
+                if !amount.is_finite() {
+                    return;
+                }
                 if phase == TouchPhase::Started || f.zoom_delta * amount < 0. {
                     f.zoom_delta = 0.;
                 }
@@ -961,7 +1098,21 @@ impl ApplicationHandler<(Id, Event)> for App {
     }
 }
 fn main() {
-    let mut builder = EventLoop::<(Id, Event)>::with_user_event();
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--grapheme-span")) {
+        if shell::print_span().is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
+    match control::cli() {
+        Ok(true) => return,
+        Ok(false) => (),
+        Err(e) => {
+            eprintln!("apus: {e}");
+            std::process::exit(1);
+        }
+    }
+    let mut builder = EventLoop::<UserEvent>::with_user_event();
     // Native Wayland does not expose global window coordinates.
     if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
         use winit::platform::x11::EventLoopBuilderExtX11;
@@ -969,6 +1120,9 @@ fn main() {
     }
     let el = builder.build().unwrap();
     let mut app = App {
+        control: control::listen(el.create_proxy())
+            .map_err(|e| eprintln!("Apus: control socket: {e}"))
+            .ok(),
         clipboard: None,
         theme: command::load(),
         events: el.create_proxy(),

@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 //! Common windowed and offscreen terminal renderer.
+mod emoji;
 mod font;
 mod gpu;
 mod upload;

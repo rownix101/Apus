@@ -1,7 +1,7 @@
 use crate::font::{EDGE_CACHE_BYTES, Fonts, SLOTS};
 use crate::screen::{self, HEADER, Packed};
 use crate::{CellSize, UploadMode, upload::Uploads};
-use alacritty_terminal::{Term, event::EventListener};
+use alacritty_terminal::{Term, event::EventListener, grid::Dimensions};
 use wgpu::{util::DeviceExt, *};
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -70,6 +70,7 @@ pub struct Renderer {
     scatter_threshold: usize,
     display: RenderPipeline,
     atlas: Buffer,
+    colors: Buffer,
     fonts: Fonts,
     grid: Option<(Buffer, BindGroup)>,
     uploads: Vec<std::ops::Range<usize>>,
@@ -125,6 +126,10 @@ impl Renderer {
             assert_eq!(cell, CellSize::default());
         }
         let atlas = glyph_atlas(device, INITIAL_SLOTS, mode, cell);
+        let mut fonts = Fonts::new();
+        fonts.cell = cell;
+        fonts.edge_limit =
+            device.limits().max_storage_buffer_binding_size as usize / size_of::<[f32; 4]>();
         let groups = [cell.stride().div_ceil(20), cell.height()];
         #[cfg(feature = "bench-ab")]
         let (compute, dispatch, scatter_threshold) = match mode {
@@ -182,7 +187,8 @@ impl Renderer {
             scatter_threshold,
             display,
             atlas,
-            fonts: Fonts::new(),
+            colors: self::upload(device, &[0u32]),
+            fonts,
             grid: None,
             uploads: vec![],
             scatter: None,
@@ -204,6 +210,14 @@ impl Renderer {
             motion.set_theme(theme);
         }
         if self.mode == Mode::Full {
+            if term.readline_repainting(now)
+                && self.full_snapshot.first().is_some_and(|header| {
+                    header[..2] == [term.columns() as u32, term.screen_lines() as u32]
+                })
+            {
+                motion.active = true;
+                return;
+            }
             self.full_snapshot = screen::snapshot(term, motion, now);
         } else {
             self.screen.capture(term, motion, now);
@@ -272,7 +286,78 @@ impl Renderer {
             *group = bind(
                 &self.device,
                 self.display.get_bind_group_layout(0),
-                &[buf, &self.atlas],
+                &[buf, &self.atlas, &self.colors],
+            );
+        }
+    }
+
+    fn update_colors(&mut self, encoder: &mut CommandEncoder, stats: &mut FrameStats) {
+        let pixels = &self.fonts.colors;
+        let start = self.fonts.color_start;
+        if pixels.is_empty() {
+            if self.colors.size() == 4 {
+                return;
+            }
+            // Atlas reset without any new emoji. Drop stale slot mappings.
+            self.colors = upload(&self.device, &[0u32]);
+        } else {
+            if start == pixels.len() {
+                return;
+            }
+            let bytes = bytemuck::cast_slice(pixels);
+            let grow = self.colors.size() < bytes.len() as u64;
+            if grow {
+                let next = self.device.create_buffer(&BufferDescriptor {
+                    label: Some("color glyphs"),
+                    size: bytes.len().next_power_of_two() as u64,
+                    usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+                if start > 0 {
+                    // Keep this copy disjoint from queue writes to the new header.
+                    let offset = (SLOTS * 4) as u64;
+                    encoder.copy_buffer_to_buffer(
+                        &self.colors,
+                        offset,
+                        &next,
+                        offset,
+                        ((start - SLOTS) * 4) as u64,
+                    );
+                }
+                self.colors = next;
+            }
+            // Reusing a buffer after an atlas reset requires clearing stale mappings.
+            // Otherwise only the newly assigned slots and tiles have changed.
+            if start == 0 {
+                self.staging.write(encoder, &self.colors, 0, bytes);
+                stats.glyph_bytes += bytes.len();
+            } else {
+                let slots = if grow {
+                    0..SLOTS
+                } else {
+                    self.fonts.color_slots.clone()
+                };
+                let header = &bytes[slots.start * 4..slots.end * 4];
+                self.staging
+                    .write(encoder, &self.colors, (slots.start * 4) as u64, header);
+                self.staging.write(
+                    encoder,
+                    &self.colors,
+                    (start * 4) as u64,
+                    &bytes[start * 4..],
+                );
+                stats.glyph_bytes += header.len() + bytes.len() - start * 4;
+            }
+            stats.glyphs += self.fonts.new_colors;
+            if !grow {
+                return;
+            }
+        }
+        if let Some((buf, group)) = &mut self.grid {
+            *group = bind(
+                &self.device,
+                self.display.get_bind_group_layout(0),
+                &[buf, &self.atlas, &self.colors],
             );
         }
     }
@@ -345,6 +430,7 @@ impl Renderer {
                 self.glyph_inputs = None;
             }
         }
+        self.update_colors(encoder, &mut stats);
         let dense = self.screen.dense();
         let cached = !matches!(self.mode, Mode::Full | Mode::Direct)
             && !self.screen.fading()
@@ -483,7 +569,7 @@ impl Renderer {
             let group = bind(
                 &self.device,
                 self.display.get_bind_group_layout(0),
-                &[&buf, &self.atlas],
+                &[&buf, &self.atlas, &self.colors],
             );
             self.scatter = None;
             self.grid = Some((buf, group));

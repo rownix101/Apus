@@ -159,15 +159,15 @@ impl Pointer {
         if self.route.replace((mouse, arrows)) != Some((mouse, arrows)) {
             self.remainder = 0.;
         }
-        if !mouse && !arrows {
-            return Action::History(delta);
-        }
         let y = match delta {
             MouseScrollDelta::LineDelta(_, y) => y as f64,
             MouseScrollDelta::PixelDelta(d) => d.y / ctx.size.2.height() as f64,
         };
-        if y == 0. {
+        if !y.is_finite() || y == 0. {
             return Action::Ignore;
+        }
+        if !mouse && !arrows {
+            return Action::History(delta);
         }
         if self.remainder.signum() != y.signum() {
             self.remainder = 0.;
@@ -276,6 +276,12 @@ mod tests {
         let delta = MouseScrollDelta::PixelDelta(Position::new(0., 11.));
         ptr.moved(ctx, Position::new(51., 90.));
         assert_eq!(ptr.wheel(ctx, delta, Started), Action::Ignore);
+        for y in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert_eq!(
+                ptr.wheel(ctx, MouseScrollDelta::LineDelta(0., y), Moved),
+                Action::Ignore
+            );
+        }
         assert_eq!(ptr.wheel(ctx, delta, Moved), sent(b"\x1b[<64;6;5M"));
         ctx.mods = ModifiersState::SHIFT;
         assert_eq!(ptr.wheel(ctx, delta, Moved), Action::History(delta));
