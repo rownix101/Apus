@@ -1,6 +1,6 @@
 [package]
 name = "apus"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 
 [dependencies]
@@ -22,3 +22,20 @@ harness = false
 [features]
 # Only include the old GPU kernel and the unbatched control for benchmarks.
 bench-ab = []
+
+[profile.dist]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.dist.package.apus]
+opt-level = 3
+
+[profile.dist.package.alacritty_terminal]
+opt-level = 3
+
+[profile.dist.package.vte]
+opt-level = 3

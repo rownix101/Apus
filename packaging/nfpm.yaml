@@ -8,7 +8,7 @@ description: Linux terminal emulator built with Rust and wgpu
 homepage: https://github.com/rownix101/Apus
 license: All rights reserved
 contents:
-  - src: target/release/apus
+  - src: target/package/apus
     dst: /usr/bin/apus
     file_info:
       mode: 0755
