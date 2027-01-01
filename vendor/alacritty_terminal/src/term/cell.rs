@@ -151,17 +151,19 @@ pub struct Cell {
 impl Default for Cell {
     #[inline]
     fn default() -> Cell {
-        Cell {
-            c: ' ',
-            bg: Color::Named(NamedColor::Background),
-            fg: Color::Named(NamedColor::Foreground),
-            flags: Flags::empty(),
-            extra: None,
-        }
+        Self::BLANK
     }
 }
 
 impl Cell {
+    const BLANK: Cell = Cell {
+        c: ' ',
+        bg: Color::Named(NamedColor::Background),
+        fg: Color::Named(NamedColor::Foreground),
+        flags: Flags::empty(),
+        extra: None,
+    };
+
     pub(super) fn shell_prefix(&self) -> usize {
         self.extra.as_ref().map_or(0, |extra| usize::from(extra.shell_prefix.0))
     }
@@ -287,6 +289,24 @@ impl GridCell for Cell {
     #[inline]
     fn flags_mut(&mut self) -> &mut Flags {
         &mut self.flags
+    }
+
+    #[inline]
+    fn reset_slice(cells: &mut [Self], template: &Self) {
+        // Array assignment drops old extras and lets the compiler copy
+        // whole blocks of blanks instead of storing each field separately.
+        const BLOCK: usize = 16;
+        let mut tail = cells;
+        if template.bg == Color::Named(NamedColor::Background) {
+            while tail.len() >= BLOCK {
+                let (block, rest) = tail.split_first_chunk_mut::<BLOCK>().unwrap();
+                *block = [Self::BLANK; BLOCK];
+                tail = rest;
+            }
+        }
+        for cell in tail {
+            cell.reset(template);
+        }
     }
 
     #[inline]

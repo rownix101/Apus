@@ -1389,6 +1389,13 @@ static INPUT_KINDS: std::sync::LazyLock<Box<[InputKind]>> = std::sync::LazyLock:
 
 impl<T: EventListener> Handler for Term<T> {
     fn input_text(&mut self, text: &str) {
+        // A UTF-8 read may contain entire ASCII lines. DEL still needs
+        // scalar handling since it does not occupy a cell.
+        if text.is_ascii() && !text.as_bytes().contains(&0x7f) {
+            self.input_ascii(text.as_bytes());
+            return;
+        }
+
         if !self.can_batch_input() {
             for c in text.chars() {
                 self.input(c);
@@ -1410,64 +1417,103 @@ impl<T: EventListener> Handler for Term<T> {
             let possible_join = first as u32 >= 0x2000 && point.column != 0
                 && (row[point.column - 1].extra.is_some()
                     || (point.column >= 2 && row[point.column - 2].extra.is_some()));
-            if pending_wrap || point.column.0 < row.occ || possible_join {
+            if pending_wrap || possible_join {
                 self.input(first);
                 continue;
             }
 
-            // As in input_ascii, the untouched suffix has uniform style.
-            let same_style = flags.is_empty() && fg == Color::Named(NamedColor::Foreground)
-                && row[point.column].bg == bg;
+            // Overwrites must discard old styles and grapheme tails. Keep
+            // their boundary checks out of the append loop below.
             let mut col = point.column;
             let mut next = Some(first);
-            while let Some(c) = next {
-                // Only compose with a base written in this run. A prior PTY
-                // read or an edit may require scalar cursor and wrap handling.
-                let kind = kinds.get(c as usize).copied()
-                    .unwrap_or_else(|| InputKind::classify(c));
-                let width = match kind {
-                    InputKind::Narrow | InputKind::Wide => kind as usize,
-                    InputKind::Scalar => break,
-                    InputKind::Regional
-                        if col == 0 || (col > point.column && !emoji::regional(row[col - 1].c)) => 1,
-                    InputKind::Join | InputKind::Regional => {
-                        if col == point.column {
-                            break;
-                        }
-                        let offset = text.len() - chars.as_str().len() - c.len_utf8();
-                        let Some((lead, remaining)) = emoji::join(row, col, text, offset) else {
-                            break;
-                        };
-                        col = lead + 2;
-                        self.damage.damage_line(point.line.0 as usize, lead.0, col.0.min(columns - 1));
-                        chars = remaining.chars();
-                        next = chars.next();
-                        continue;
-                    },
-                };
-                if col.0 + width > columns {
-                    break;
-                }
-
-                let cell = &mut row[col];
-                cell.c = c;
-                if !same_style {
-                    cell.fg = fg;
-                    cell.bg = bg;
-                    cell.flags = flags;
-                }
-                col += 1;
-                if width == 2 {
-                    cell.flags.insert(Flags::WIDE_CHAR);
-                    let spacer = &mut row[col];
-                    if !same_style {
-                        spacer.fg = fg;
-                        spacer.bg = bg;
+            if col.0 < row.occ {
+                while let Some(c) = next {
+                    let width = match kinds.get(c as usize) {
+                        Some(InputKind::Narrow) => 1,
+                        Some(InputKind::Wide) => 2,
+                        _ => break,
+                    };
+                    if col.0 + width > columns {
+                        break;
                     }
-                    spacer.flags = flags | Flags::WIDE_CHAR_SPACER;
-                    col += 1;
+                    // Leave split pairs and cleanup of a previous line's
+                    // wrap placeholder to write_at_cursor.
+                    let last = col + (width - 1);
+                    if row[col].flags.contains(Flags::WIDE_CHAR_SPACER)
+                        || row[last].flags.contains(Flags::WIDE_CHAR)
+                        || (col <= 1 && row[col].flags.contains(Flags::WIDE_CHAR))
+                    {
+                        break;
+                    }
+                    if width == 1 {
+                        row[col] = Cell { c, fg, bg, flags, extra: None };
+                    } else {
+                        let pair = &mut row[col..col + 2];
+                        pair[0] = Cell { c, fg, bg, flags: flags | Flags::WIDE_CHAR, extra: None };
+                        pair[1] = Cell {
+                            c: ' ',
+                            fg,
+                            bg,
+                            flags: flags | Flags::WIDE_CHAR_SPACER,
+                            extra: None,
+                        };
+                    }
+                    col += width;
+                    next = chars.next();
                 }
-                next = chars.next();
+            } else {
+                // As in input_ascii, the untouched suffix has uniform style.
+                let same_style = flags.is_empty() && fg == Color::Named(NamedColor::Foreground)
+                    && row[point.column].bg == bg;
+                while let Some(c) = next {
+                    // Only compose with a base written in this run. A prior PTY
+                    // read or an edit may require scalar cursor and wrap handling.
+                    let kind = kinds.get(c as usize).copied()
+                        .unwrap_or_else(|| InputKind::classify(c));
+                    let width = match kind {
+                        InputKind::Narrow | InputKind::Wide => kind as usize,
+                        InputKind::Scalar => break,
+                        InputKind::Regional
+                            if col == 0 || (col > point.column && !emoji::regional(row[col - 1].c)) => 1,
+                        InputKind::Join | InputKind::Regional => {
+                            if col == point.column {
+                                break;
+                            }
+                            let offset = text.len() - chars.as_str().len() - c.len_utf8();
+                            let Some((lead, remaining)) = emoji::join(row, col, text, offset) else {
+                                break;
+                            };
+                            col = lead + 2;
+                            self.damage.damage_line(point.line.0 as usize, lead.0, col.0.min(columns - 1));
+                            chars = remaining.chars();
+                            next = chars.next();
+                            continue;
+                        },
+                    };
+                    if col.0 + width > columns {
+                        break;
+                    }
+
+                    let cell = &mut row[col];
+                    cell.c = c;
+                    if !same_style {
+                        cell.fg = fg;
+                        cell.bg = bg;
+                        cell.flags = flags;
+                    }
+                    col += 1;
+                    if width == 2 {
+                        cell.flags.insert(Flags::WIDE_CHAR);
+                        let spacer = &mut row[col];
+                        if !same_style {
+                            spacer.fg = fg;
+                            spacer.bg = bg;
+                        }
+                        spacer.flags = flags | Flags::WIDE_CHAR_SPACER;
+                        col += 1;
+                    }
+                    next = chars.next();
+                }
             }
 
             self.readline_clear = None;
@@ -1496,7 +1542,7 @@ impl<T: EventListener> Handler for Term<T> {
 
                 let point = self.grid.cursor.point;
                 let count = bytes.len().min(columns - point.column.0);
-                let end = point.column + count;
+                let mut end = point.column + count;
                 let row = &mut self.grid[point.line];
                 // Beyond occ the row is still blank, as on a newly scrolled line.
                 // Only overwrites can hit a wide glyph and affect its other half.
@@ -1506,12 +1552,26 @@ impl<T: EventListener> Handler for Term<T> {
                 let same_style = !overwrite && flags.is_empty()
                     && fg == Color::Named(NamedColor::Foreground)
                     && bg == row[point.column].bg;
-                let cells = &mut row[point.column..end];
-                if overwrite && cells.iter().any(|cell| {
-                    cell.flags.intersects(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER)
-                }) {
-                    break;
+                // Fully covered pairs are replaced together. Leave split
+                // pairs and previous-line placeholder cleanup to input().
+                if overwrite {
+                    let wide = Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER;
+                    let touches_wrap = point.column <= 1
+                        && row[point.column..end.min(Column(2))]
+                            .iter()
+                            .any(|c| c.flags.intersects(wide));
+                    if row[end - 1].flags.contains(Flags::WIDE_CHAR) {
+                        end -= 1;
+                    }
+                    if touches_wrap || end == point.column
+                        || row[point.column].flags.contains(Flags::WIDE_CHAR_SPACER)
+                    {
+                        self.input(bytes[0] as char);
+                        bytes = &bytes[1..];
+                        continue;
+                    }
                 }
+                let cells = &mut row[point.column..end];
 
                 self.readline_clear = None;
                 if same_style {
@@ -1523,9 +1583,9 @@ impl<T: EventListener> Handler for Term<T> {
                         *cell = Cell { c: byte as char, fg, bg, flags, extra: None };
                     }
                 }
+                bytes = &bytes[cells.len()..];
                 self.grid.cursor.input_needs_wrap = end == columns;
                 self.grid.cursor.point.column = end.min(self.last_column());
-                bytes = &bytes[count..];
             }
         }
 

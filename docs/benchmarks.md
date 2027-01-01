@@ -31,6 +31,8 @@ APUS_BENCH_THEMES=midnight,iris APUS_CASES=typing,scroll,cjk,emoji_mixed APUS_RO
 python3 benches/summarize.py target/themes.csv
 # 真实窗口 PTY 吞吐，运行时请勿向测试窗口输入
 cargo run --release --locked -- python3 benches/pty_throughput.py --output target/pty.csv
+# 单独测量文本解析与网格写入
+cargo test --release --locked --test text_throughput -- --ignored --nocapture
 # 单独测量网格滚动，不经过 PTY 和窗口
 cargo test --release --locked --test scroll_latency -- --ignored --nocapture
 # 主屏幕回滚延迟与内存，须作为 Apus 的直接子进程运行
@@ -50,6 +52,8 @@ XMODIFIERS=@im=none python3 benches/input_latency.py target/release/apus --curso
 启动基准使用临时配置，逐组预热后报告从启动进程到 Wayland 主窗口首次提交内容的中位耗时。默认比较内建主题和仅改背景色的自定义主题。追加 `--font "已安装的字体族名"` 可测试 10 个共用该字体的主题。测试会短暂打开多个窗口，使用 `/bin/sleep` 排除交互式 shell 初始化，不包含合成器显示首帧的等待时间。
 
 PTY 基准通过最后一次光标位置报告确认解析完成，单位为 MiB/s。比较时请保持终端行列数和测试数据量相同。这个数值不包含合成器最终呈现的等待时间。
+
+`text_throughput` 在 100 列 × 30 行的备用屏幕上回放文本，测量解析与网格写入吞吐量，排除 PTY、窗口和 GPU。每次输入约 16 KiB，每轮约 4 MiB，预热一轮后取七轮中位数。分别测试中文、中英文混排、纯 ASCII 整行覆盖，以及中文和 ASCII 交替覆盖。另测中文和 ASCII 连续滚动，用于检查追加写入性能。
 
 `scroll_latency` 默认以 23 微秒的间隔触发单行滚动（可用 `APUS_SCROLL_GAP_US` 调整），分别测量空行和直接写入短文本时的网格操作，报告纳秒级 P50、P95、P99、P99.9 和超过 500 纳秒的样本数。计时排除首行分配和行间等待。
 

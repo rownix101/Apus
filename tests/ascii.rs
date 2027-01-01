@@ -13,6 +13,12 @@ use alacritty_terminal::{
 fn text_runs_match_bytewise_input() {
     let streams = [
         "0123456789",
+        "\r一二三四五\r六七八九十\rabcdefghij",
+        "\r一二三四五\x1b[2Gabcdef\r一二三四五\rabcdefg",
+        "\r123456789界中文\rABCDEFGH\r123456789界中文\r混排AB",
+        "\r👩‍💻👍🏽🇨🇳❤️1️⃣\r\x1b[1;32m甲乙丙丁戊\x1b[0m",
+        "\r\x1b]8;id=overwrite;https://example.org\x1b\\abcdefghij\x1b]8;;\x1b\\\r甲乙丙丁戊",
+        "\r中文\rabc\x7fdefghij\r界界界界界\rABCDEFGHIJ",
         "\r\nΚαλημέρα Привет café こんにちは 안녕하세요 مرحبا हिन्दी שלום",
         "\r\nA\u{301}α\u{301}Київ 한 字𠀀𪛖\u{e0100}𠀁👩‍💻",
         "\r\n\x1b[44m\x1b[2Kかな한글éΩ\x1b[0m\r\n\x1b[1;31;43mΓειά漢한글\x1b[0m",
@@ -244,4 +250,37 @@ fn split_utf8_consumes_only_the_emitted_character() {
             (true, '!')
         ]
     );
+}
+
+#[test]
+fn recycled_rows_reset_blocks_and_tails() {
+    use alacritty_terminal::{
+        grid::Grid,
+        index::Column,
+        term::cell::{Cell, Flags},
+        vte::ansi::{Color, NamedColor},
+    };
+    use std::sync::Arc;
+
+    for width in [15, 16, 17, 31, 32, 33, 100] {
+        let mut grid = Grid::<Cell>::new(3, width, 0);
+        for bg in [Color::Named(NamedColor::Background), Color::Indexed(42)] {
+            let mut dirty = Cell {
+                c: 'x',
+                flags: Flags::BOLD,
+                bg: Color::Indexed(7),
+                ..Cell::default()
+            };
+            dirty.push_zerowidth('\u{301}');
+            let extra = Arc::downgrade(dirty.extra.as_ref().unwrap());
+            grid[Line(0)][..].fill(dirty);
+            grid.cursor.template.bg = bg;
+            grid.scroll_up::<Color>(&(Line(0)..Line(3)), 1);
+
+            assert!(extra.upgrade().is_none());
+            for col in 0..width {
+                assert_eq!(grid[Line(2)][Column(col)], Cell::from(bg));
+            }
+        }
+    }
 }

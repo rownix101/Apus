@@ -23,6 +23,11 @@ widths and emoji handling for the first two Unicode planes. Higher planes
 use the same classifier directly. Cells in the untouched suffix of a row
 reuse matching foreground, background and style.
 
+Overwrites batch complete wide pairs and clear stale cell extras.
+Partial pairs, previous-line wrap cleanup and emoji composition during
+overwrites use scalar input. Printable ASCII runs within UTF-8 reads
+also use input_ascii.
+
 src/term/emoji.rs caches validated two-column
 emoji suffixes from the current run, up to 256 entries per thread. Cells
 share the suffix through Arc and detach on mutation. Edits, split sequences,
@@ -53,6 +58,11 @@ polling idle queues. Only the worker locks the producer. The reader pops
 one row without waiting for a group, replaces the queue on a width change
 and allocates locally if the worker falls behind. No terminal state goes to
 the worker.
+
+Row::reset delegates the dirty prefix to GridCell::reset_slice. Cell
+resets default-background rows in blocks of 16 blanks. Array assignment
+drops existing cell extras. Partial blocks and non-default backgrounds
+use individual cell resets.
 
 Single-line full-viewport growth uses a spare slot directly when available.
 A fresh row already matches the default reset discriminant. Reused rows
