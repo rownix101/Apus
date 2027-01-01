@@ -284,7 +284,7 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 
 ## 发布
 
-GitHub Actions 在 Ubuntu 26.04 的 x86_64 和 ARM64 原生 runner 上运行构建、测试和打包。提交到 main、创建 PR 或手动运行时，可从工作流下载构建产物。推送与 Cargo.toml 版本一致的标签（如 `v0.2.1`）后，两个架构都成功才会发布 GitHub Release。
+GitHub Actions 在 Ubuntu 26.04 的 x86_64 和 ARM64 原生 runner 上运行构建、测试和打包。提交到 main、创建 PR 或手动运行时，可从工作流下载构建产物。推送与 Cargo.toml 版本一致的标签（如 `v0.2.2`）后，两个架构都成功才会发布 GitHub Release。
 
 日常开发和测试使用稳定版 Rust。发行包使用独立的 `dist` 配置，保留 Apus、alacritty_terminal 和 vte 的速度优化，其他依赖和标准库偏向体积优化。发行版启用完整 LTO，移除符号和标准库回溯，panic 时直接终止进程。在 glibc 2.36 及以上的构建机上，打包脚本还会启用 RELR 压缩相对重定位表，这类产物需要支持 RELR 的动态加载器。调试崩溃时建议使用普通开发构建。
 
