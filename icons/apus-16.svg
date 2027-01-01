@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <title>Apus</title>
+  <rect x="0.5" y="0.5" width="15" height="15" rx="4" fill="#1e314c"/>
+  <path fill="#69baff" d="M7 7L12 8C9.5 10.5 6 12.25 3 13Q5.5 10 7 7Z"/>
+  <path fill="#7aebd6" d="M2.5 3C7 3.5 9 5.5 10 5.5Q11.5 5.5 12 6.5L14 7.5 12 8Q10 8.5 8.5 9.5Q6 6.25 2.5 3Z"/>
+  <rect x="9" y="11" width="4" height="1" rx=".2" fill="#c4f4f4"/>
+</svg>

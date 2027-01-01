@@ -24,6 +24,10 @@ contents:
     dst: /usr/share/licenses/apus/simdutf8/LICENSE-MIT
   - src: icons/apus.desktop
     dst: /usr/share/applications/apus.desktop
+  - src: icons/apus-16.png
+    dst: /usr/share/icons/hicolor/16x16/apps/apus.png
+  - src: icons/apus-24.png
+    dst: /usr/share/icons/hicolor/24x24/apps/apus.png
   - src: icons/apus.svg
     dst: /usr/share/icons/hicolor/scalable/apps/apus.svg
   - src: icons/apus-symbolic.svg
