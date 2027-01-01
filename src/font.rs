@@ -290,6 +290,10 @@ impl Fonts {
             edge_limit: usize::MAX,
         }
     }
+    pub fn free_slots(&self) -> usize {
+        SLOTS - 1 - self.cache.len()
+    }
+
     // Only invalidate existing IDs if the current grid could actually free a slot.
     // Bound scratch space even when the input contains far more glyphs than fit.
     fn needs_rebuild(&self, cells: &[[u32; 4]]) -> bool {
@@ -481,7 +485,7 @@ impl Fonts {
         let mut seen = HashSet::new();
         let pending: Vec<_> = chars
             .filter(|&c| self.lookup(c).is_none() && seen.insert(c))
-            .take(SLOTS - 1 - self.cache.len())
+            .take(self.free_slots())
             .collect();
         if pending.len() < 64
             && pending

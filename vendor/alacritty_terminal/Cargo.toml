@@ -16,7 +16,10 @@ regex-search = ["dep:regex-automata"]
 serde = ["dep:serde", "bitflags/serde", "vte/serde"]
 
 [dependencies]
+png = "0.18"
+flate2 = "1"
 base64 = "0.22.0"
+base64-simd = "0.8"
 rtrb = "0.3.6"
 bitflags = "2.4.1"
 libc = "0.2"

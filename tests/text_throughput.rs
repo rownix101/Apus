@@ -15,6 +15,11 @@ fn text_throughput() {
         ("ascii_redraw", format!("\r{ascii}")),
         ("cjk_scroll", format!("{cjk}\r\n")),
         ("ascii_scroll", format!("{ascii}\r\n")),
+        ("cjk_wrap", "终端持续输出日志任务完成".repeat(9)),
+        (
+            "multilingual",
+            "Καλημέρα Привет café こんにちは 안녕하세요 ".repeat(2) + "\r\n",
+        ),
     ] {
         let mut term = Term::new(Default::default(), &TermSize::new(100, 30), VoidListener);
         let mut parser: Processor = Default::default();

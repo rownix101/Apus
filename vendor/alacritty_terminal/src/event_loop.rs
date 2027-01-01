@@ -6,7 +6,7 @@ use std::fmt::{self, Display, Formatter};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -25,6 +25,9 @@ pub(crate) const READ_BUFFER_SIZE: usize = 0x10_0000;
 
 /// Max bytes to read from the PTY while the terminal is locked.
 const MAX_LOCKED_READ: usize = u16::MAX as usize;
+
+#[cfg(target_os = "linux")]
+mod bulk;
 
 /// Messages that may be sent to the `EventLoop`.
 #[derive(Debug)]
@@ -48,6 +51,7 @@ pub struct EventLoop<T: tty::EventedPty, U: EventListener> {
     pty: T,
     rx: PeekableReceiver<Msg>,
     tx: Sender<Msg>,
+    input: Option<Arc<FastInput>>,
     terminal: Arc<FairMutex<Term<U>>>,
     event_proxy: U,
     drain_on_exit: bool,
@@ -69,10 +73,14 @@ where
     ) -> io::Result<EventLoop<T, U>> {
         let (tx, rx) = mpsc::channel();
         let poll = Poller::new()?.into();
+        let input = pty.input_handle().map(|master| {
+            Arc::new(FastInput { master, pending: Default::default() })
+        });
         Ok(EventLoop {
             poll,
             pty,
             tx,
+            input,
             rx: PeekableReceiver::new(rx),
             terminal,
             event_proxy,
@@ -82,7 +90,17 @@ where
     }
 
     pub fn channel(&self) -> EventLoopSender {
-        EventLoopSender { sender: self.tx.clone(), poller: self.poll.clone() }
+        EventLoopSender {
+            sender: self.tx.clone(),
+            poller: self.poll.clone(),
+            input: self.input.as_ref().map(Arc::downgrade).unwrap_or_default(),
+        }
+    }
+
+    fn retire(&self, count: usize) {
+        if let Some(input) = &self.input {
+            *input.pending.lock() -= count;
+        }
     }
 
     /// Drain the channel.
@@ -92,7 +110,10 @@ where
         while let Some(msg) = self.rx.recv() {
             match msg {
                 Msg::Input(input) => state.write_list.push_back(input),
-                Msg::Resize(window_size) => self.pty.on_resize(window_size),
+                Msg::Resize(window_size) => {
+                    self.pty.on_resize(window_size);
+                    self.retire(1);
+                },
                 Msg::Shutdown => return false,
             }
         }
@@ -110,6 +131,21 @@ where
     where
         X: Write,
     {
+        #[cfg(target_os = "linux")]
+        if state.sustained && writer.is_none() {
+            if state.worker.is_none() {
+                state.worker = bulk::Worker::new(self.terminal.clone()).ok();
+            }
+            if let Some(worker) = &mut state.worker {
+                let (processed, result) =
+                    worker.run(self.pty.reader(), &mut state.parser, &self.terminal);
+                state.sustained = processed >= bulk::THRESHOLD;
+                if state.parser().sync_bytes_count() < processed {
+                    self.event_proxy.send_event(Event::Wakeup);
+                }
+                return result;
+            }
+        }
         let mut unprocessed = 0;
         let mut processed = 0;
 
@@ -160,7 +196,7 @@ where
             }
 
             // Parse the incoming bytes.
-            state.parser.advance(&mut **terminal, &buf[..unprocessed]);
+            state.parser().advance(&mut **terminal, &buf[..unprocessed]);
 
             processed += unprocessed;
             unprocessed = 0;
@@ -171,8 +207,13 @@ where
             }
         }
 
+        #[cfg(target_os = "linux")]
+        {
+            state.sustained = processed >= bulk::THRESHOLD;
+        }
+
         // Queue terminal redraw unless all processed bytes were synchronized.
-        if state.parser.sync_bytes_count() < processed && processed > 0 {
+        if state.parser().sync_bytes_count() < processed && processed > 0 {
             self.event_proxy.send_event(Event::Wakeup);
         }
 
@@ -193,6 +234,7 @@ where
                     Ok(n) => {
                         current.advance(n);
                         if current.finished() {
+                            self.retire(1);
                             state.goto_next();
                             break 'write_one;
                         }
@@ -236,7 +278,7 @@ where
 
             'event_loop: loop {
                 // Wakeup the event loop when a synchronized update timeout was reached.
-                let handler = state.parser.sync_timeout();
+                let handler = state.parser().sync_timeout();
                 let timeout =
                     handler.sync_timeout().map(|st| st.saturating_duration_since(Instant::now()));
 
@@ -253,7 +295,7 @@ where
 
                 // Handle synchronized update timeout.
                 if events.is_empty() && self.rx.peek().is_none() {
-                    state.parser.stop_sync(&mut *self.terminal.lock());
+                    state.parser().stop_sync(&mut *self.terminal.lock());
                     self.event_proxy.send_event(Event::Wakeup);
                     continue;
                 }
@@ -321,6 +363,7 @@ where
 
                 if hung_up {
                     // No slave can receive input. Do not queue it indefinitely.
+                    self.retire(state.write_list.len() + usize::from(state.writing.is_some()));
                     state.writing = None;
                     state.write_list.clear();
                     continue;
@@ -413,15 +456,52 @@ impl std::error::Error for EventLoopSendError {
     }
 }
 
+// Serialize producers only through the nonblocking write or enqueue. Count
+// messages until fully written or resized, including a partially written paste.
+// A later key must never overtake data that has already left the channel.
+struct FastInput {
+    master: File,
+    pending: parking_lot::Mutex<usize>,
+}
+
+impl FastInput {
+    fn try_write(&self, msg: &mut Msg) -> bool {
+        let Msg::Input(bytes) = msg else { return false };
+        if bytes.len() > 64 {
+            return false;
+        }
+        match (&self.master).write(bytes) {
+            Ok(n) if n == bytes.len() => return true,
+            Ok(n) if n != 0 => *bytes = Cow::Owned(bytes[n..].to_vec()),
+            _ => (),
+        }
+        false
+    }
+}
+
 #[derive(Clone)]
 pub struct EventLoopSender {
     sender: Sender<Msg>,
     poller: Arc<Poller>,
+    // Senders must not keep a closed session's PTY alive.
+    input: Weak<FastInput>,
 }
 
 impl EventLoopSender {
-    pub fn send(&self, msg: Msg) -> Result<(), EventLoopSendError> {
-        self.sender.send(msg).map_err(EventLoopSendError::Send)?;
+    pub fn send(&self, mut msg: Msg) -> Result<(), EventLoopSendError> {
+        if matches!(&msg, Msg::Input(bytes) if bytes.is_empty()) {
+            return Ok(());
+        }
+        if let Some(input) = self.input.upgrade() {
+            let mut pending = input.pending.lock();
+            if *pending == 0 && input.try_write(&mut msg) {
+                return Ok(());
+            }
+            self.sender.send(msg).map_err(EventLoopSendError::Send)?;
+            *pending += 1;
+        } else {
+            self.sender.send(msg).map_err(EventLoopSendError::Send)?;
+        }
         self.poller.notify().map_err(EventLoopSendError::Io)
     }
 }
@@ -434,10 +514,19 @@ impl EventLoopSender {
 pub struct State {
     write_list: VecDeque<Cow<'static, [u8]>>,
     writing: Option<Writing>,
-    parser: ansi::Processor,
+    parser: Option<Box<ansi::Processor>>,
+    #[cfg(target_os = "linux")]
+    worker: Option<bulk::Worker>,
+    #[cfg(target_os = "linux")]
+    sustained: bool,
 }
 
 impl State {
+    // Only the bulk worker temporarily takes ownership during a read.
+    fn parser(&mut self) -> &mut ansi::Processor {
+        self.parser.get_or_insert_with(Box::default)
+    }
+
     #[inline]
     fn ensure_next(&mut self) {
         if self.writing.is_none() {

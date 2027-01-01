@@ -7,7 +7,7 @@ use wayland_client::{
     protocol::wl_registry,
     protocol::{
         wl_data_device as device, wl_data_device_manager as manager, wl_data_offer as offer,
-        wl_data_source as source, wl_pointer, wl_seat, wl_surface,
+        wl_data_source as source, wl_keyboard, wl_pointer, wl_seat, wl_surface,
     },
 };
 use wayland_protocols::xdg::{
@@ -36,7 +36,10 @@ pub fn surface_id(window: &Window) -> Option<ObjectId> {
 }
 
 #[derive(Default)]
-struct State {
+pub(crate) struct State {
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    keyboard_focus: Option<ObjectId>,
+    focus_locks: Option<u32>,
     pointer: Option<wl_pointer::WlPointer>,
     focus: Option<ObjectId>,
     press: Option<(ObjectId, u32)>,
@@ -47,6 +50,7 @@ struct State {
     result: Option<bool>,
 }
 pub struct Dnd {
+    pub layers: Option<crate::window::wayland::Globals>,
     conn: Connection,
     queue: EventQueue<State>,
     state: State,
@@ -72,6 +76,7 @@ impl Dnd {
         let conn = Connection::from_backend(backend);
         let (globals, mut queue) = registry_queue_init::<State>(&conn).ok()?;
         let qh = queue.handle();
+        let layers = crate::window::wayland::Globals::bind(&conn, &globals, &qh);
         let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=8, ()).ok()?;
         let manager: manager::WlDataDeviceManager = globals.bind(&qh, 3..=3, ()).ok()?;
         let extension = globals.bind(&qh, 1..=1, ()).ok();
@@ -79,6 +84,7 @@ impl Dnd {
         let mut state = State::default();
         queue.roundtrip(&mut state).ok()?;
         Some(Self {
+            layers,
             conn,
             queue,
             state,
@@ -88,6 +94,15 @@ impl Dnd {
             drag: None,
             _display: display,
         })
+    }
+    // Use the same seat and guest queue as the pointer. winit 0.30 does not
+    // expose locked modifiers, but dispatches the shared display before input.
+    pub fn focus_locks(&mut self, window: &Window) -> Option<u32> {
+        self.queue.dispatch_pending(&mut self.state).ok()?;
+        if self.state.keyboard_focus.as_ref()? != &surface_id(window)? {
+            return None;
+        }
+        self.state.focus_locks
     }
     pub fn active(&self) -> bool {
         self.state.source.is_some()
@@ -114,6 +129,15 @@ impl Dnd {
         // motion can cross directly into another Apus window.
         let _ = self.queue.roundtrip(&mut self.state);
         Some(())
+    }
+    pub fn unmap(&self, window: &Window) -> bool {
+        let Some(surface) = surface_id(window).and_then(|id| Surface::from_id(&self.conn, id).ok())
+        else {
+            return false;
+        };
+        surface.attach(None, 0, 0);
+        surface.commit();
+        true
     }
     pub fn can_attach(&self) -> bool {
         self.drag.is_some()
@@ -182,6 +206,15 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
             capabilities: WEnum::Value(c),
         } = event
         {
+            if c.contains(wl_seat::Capability::Keyboard) {
+                s.keyboard.get_or_insert_with(|| seat.get_keyboard(qh, ()));
+            } else if let Some(k) = s.keyboard.take() {
+                if k.version() >= 3 {
+                    k.release();
+                }
+                s.keyboard_focus = None;
+                s.focus_locks = None;
+            }
             if c.contains(wl_seat::Capability::Pointer) {
                 s.pointer.get_or_insert_with(|| seat.get_pointer(qh, ()));
             } else if let Some(p) = s.pointer.take() {
@@ -190,6 +223,36 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                 }
                 s.press = None;
             }
+        }
+    }
+}
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
+    fn event(
+        s: &mut Self,
+        keyboard: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if s.keyboard.as_ref() != Some(keyboard) {
+            return;
+        }
+        match event {
+            wl_keyboard::Event::Enter { surface, .. } => {
+                s.keyboard_focus = Some(surface.id());
+                s.focus_locks = None;
+            }
+            // The first modifiers event after enter is the focus snapshot.
+            // Later events may already include lock keys queued for winit.
+            wl_keyboard::Event::Modifiers { mods_locked, .. } if s.keyboard_focus.is_some() => {
+                s.focus_locks.get_or_insert(mods_locked);
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                s.keyboard_focus = None;
+                s.focus_locks = None;
+            }
+            _ => {}
         }
     }
 }

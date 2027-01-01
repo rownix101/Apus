@@ -1,3 +1,6 @@
+mod updates;
+pub(crate) mod wayland;
+mod x11;
 use crate::{
     Session,
     bar::Labels,
@@ -10,6 +13,7 @@ use std::{
     sync::{Arc, Mutex, atomic::AtomicBool},
 };
 use std::{collections::HashMap, sync::atomic::Ordering};
+use updates::{Backend, Updates};
 use wgpu::{CurrentSurfaceTexture, Device, Instance, Queue, Surface, SurfaceConfiguration};
 use winit::{dpi::PhysicalSize, window::Window};
 
@@ -126,7 +130,10 @@ pub struct Gpu {
     graphics: Rc<Graphics>,
     id: winit::window::WindowId,
     surface_lost: bool,
+    backend: Option<Backend>,
+    updates: Updates,
     force_pipeline: bool,
+    prefetched: Option<wgpu::SurfaceTexture>,
     surface: Surface<'static>,
     config: SurfaceConfiguration,
     suspended: bool,
@@ -154,12 +161,26 @@ impl Gpu {
 
     pub fn invalidate_terminals(&mut self) {
         self.renderers.clear();
+        self.prefetched = None;
+        self.updates.invalidate();
+        if let Some(Backend::Wayland(p)) = &mut self.backend {
+            p.invalidate();
+        }
     }
+    pub fn poll_images(&self) {
+        if let Some(Backend::Wayland(p)) = &self.backend {
+            p.poll_images(&self.device);
+        }
+    }
+
     pub fn lost(&self) -> bool {
         self.surface_lost || self.graphics.loss.lost.load(Ordering::Acquire)
     }
 
-    pub async fn new(window: Arc<Window>) -> Result<Self, Box<dyn std::error::Error>> {
+    pub async fn new(
+        window: Arc<Window>,
+        layers: Option<&wayland::Globals>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let size = window.inner_size();
         let id = window.id();
         let cached = GRAPHICS
@@ -187,10 +208,32 @@ impl Gpu {
         let size = extent.unwrap_or(PhysicalSize::new(1, 1));
         // Match get_default_config without querying Wayland capabilities twice.
         let unsupported = || apus::config::messages().surface;
+        let mode = match std::env::var("APUS_RENDERER").as_deref() {
+            Ok("full") => Mode::Full,
+            Ok("direct") => Mode::Direct,
+            _ => Mode::Incremental,
+        };
+        let format = *caps.formats.first().ok_or_else(unsupported)?;
+        let mut usage =
+            wgpu::TextureUsages::RENDER_ATTACHMENT | (caps.usages & wgpu::TextureUsages::COPY_DST);
+        let backend = if mode != Mode::Incremental {
+            None
+        } else if let Some(layers) = layers
+            && matches!(
+                format,
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+            )
+        {
+            usage |= caps.usages & wgpu::TextureUsages::COPY_SRC;
+            wayland::Presenter::new(&window, layers)
+                .map(Box::new)
+                .map(Backend::Wayland)
+        } else {
+            x11::Presenter::new(&window).map(Box::new).map(Backend::X11)
+        };
         let config = SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | (caps.usages & wgpu::TextureUsages::COPY_DST),
-            format: *caps.formats.first().ok_or_else(unsupported)?,
+            usage,
+            format,
             width: size.width,
             height: size.height,
             desired_maximum_frame_latency: 2,
@@ -209,11 +252,6 @@ impl Gpu {
             .unwrap()
             .insert(id, Arc::downgrade(&window));
         let stats = std::env::var("APUS_STATS").as_deref() == Ok("1");
-        let mode = match std::env::var("APUS_RENDERER").as_deref() {
-            Ok("full") => Mode::Full,
-            Ok("direct") => Mode::Direct,
-            _ => Mode::Incremental,
-        };
         if stats {
             eprintln!("Apus {mode:?} {:?} {:?}", config.format, config.usage);
         }
@@ -223,7 +261,10 @@ impl Gpu {
             graphics,
             id,
             surface_lost: false,
+            backend,
+            updates: Default::default(),
             force_pipeline: setting.as_deref() == Ok("1"),
+            prefetched: None,
             surface,
             config,
             suspended: extent.is_none(),
@@ -246,6 +287,12 @@ impl Gpu {
         // A restore still needs configuration even if the extent is unchanged.
         if !self.suspended && extent == Some(self.size()) {
             return None;
+        }
+
+        self.prefetched = None;
+        self.updates.invalidate();
+        if let Some(Backend::Wayland(p)) = &mut self.backend {
+            p.invalidate();
         }
         self.suspended = extent.is_none();
         let size = extent?;
@@ -290,12 +337,15 @@ impl Gpu {
         }
         // Overlap CPU-only work with the previous submission and presentation.
         // No terminal lock is held while waiting for the worker or swapchain.
-        let early = if self
-            .graphics
-            .pipeline
-            .borrow()
-            .as_ref()
-            .is_some_and(Pipeline::pending)
+        // A retained window update needs no swapchain image.
+        let early = if self.prefetched.is_some()
+            || self.backend.is_some()
+            || self
+                .graphics
+                .pipeline
+                .borrow()
+                .as_ref()
+                .is_some_and(Pipeline::pending)
         {
             None
         } else {
@@ -305,6 +355,8 @@ impl Gpu {
             Some(frame)
         };
         let mut animate = false;
+        let mut output = false;
+        let mut transfer = false;
         let mut counts = Vec::new();
         sync_renderers(
             &mut self.renderers,
@@ -317,23 +369,73 @@ impl Gpu {
             let s = sessions.get_mut(&pane.id).unwrap();
             let renderer = self.renderers.get_mut(&pane.id).unwrap();
             let wakeups = s.wakeups.swap(0, Ordering::Relaxed);
+            output |= wakeups != 0;
             s.motion.set_theme(labels.theme);
             s.motion.hide_cursor = pane.id != labels.focus;
-            renderer.capture(&mut *s.term.lock(), &mut s.motion, now);
+            {
+                let mut term = s.term.lock();
+                transfer |= term.receiving_image();
+                renderer.capture(&mut *term, &mut s.motion, now);
+            }
             renderer.prepare();
             if self.stats {
                 counts.push(wakeups);
             }
             animate |= s.motion.active;
         }
-        let frame = if let Some(frame) = early {
+        if let Some(backend) = &mut self.backend {
+            let result = backend.ready(window, &mut self.updates).and_then(|ready| {
+                let reusable = ready
+                    && output
+                    && !animate
+                    && self.labels.labels_match(
+                        labels.cols,
+                        labels.lines.len() as u32,
+                        &labels.cells,
+                        labels.gutter,
+                    );
+                match self
+                    .updates
+                    .plan(&labels, panes, &mut self.renderers, reusable)
+                {
+                    Some(patch) => backend.present(window, &self.graphics, patch),
+                    None => Ok(None),
+                }
+            });
+            match result {
+                Ok(Some(r)) => {
+                    if self.stats {
+                        if r.width == 0 {
+                            eprintln!("Apus unchanged");
+                        } else {
+                            eprintln!("Apus {} {}x{}", backend.name(), r.width, r.height);
+                        }
+                    }
+                    // A partial transfer does not change pixels. Overlap
+                    // swapchain acquisition with the rest of the PTY read.
+                    if transfer && r.width == 0 && self.prefetched.is_none() {
+                        self.graphics.finish();
+                        self.prefetched = self.acquire(window);
+                    }
+                    return;
+                }
+                Ok(None) => (),
+                Err(err) => {
+                    if self.stats {
+                        eprintln!("Apus {}: {err}", backend.name());
+                    }
+                    self.backend = None;
+                }
+            }
+        }
+        let frame = if let Some(frame) = early.or_else(|| self.prefetched.take()) {
             frame
         } else {
             self.graphics.finish();
             let Some(frame) = self.acquire(window) else {
                 // Capture consumed damage and allocated glyph IDs. Discard these
                 // snapshots so the next successful frame rebuilds every slot.
-                self.renderers.clear();
+                self.invalidate_terminals();
                 return;
             };
             frame
@@ -407,13 +509,31 @@ impl Gpu {
                 &labels.lines[..labels.overlay],
             );
         }
+        match &mut self.backend {
+            Some(Backend::X11(p)) => p.submitted(),
+            Some(Backend::Wayland(p)) => p.submitted(
+                &self.device,
+                &mut encoder,
+                &frame.texture,
+                self.updates.first_image,
+            ),
+            None => (),
+        }
         if threaded && let Some(p) = self.graphics.pipeline.borrow_mut().as_mut() {
             p.submit(encoder.finish(), Some((window.clone(), frame)));
-            return;
+        } else {
+            self.queue.submit([encoder.finish()]);
+            window.pre_present_notify();
+            frame.present();
         }
-        self.queue.submit([encoder.finish()]);
-        window.pre_present_notify();
-        frame.present();
+        if self.backend.is_some()
+            && output
+            && let Some(renderer) = self.renderers.get_mut(&labels.focus)
+            && let Some(cmd) = renderer.prepare_letters(sessions[&labels.focus].motion.typing(now))
+        {
+            self.graphics.finish();
+            self.queue.submit([cmd]);
+        }
     }
 }
 

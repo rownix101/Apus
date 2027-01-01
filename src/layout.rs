@@ -356,6 +356,9 @@ impl Tabs {
     }
     pub fn layout(&self, width: u32, height: u32, dividers: &mut Vec<Divider>) -> Vec<Pane> {
         dividers.clear();
+        if self.list.is_empty() {
+            return Vec::new();
+        }
         let bar = self.bar_height();
         let mut panes = vec![];
         let single = Tree::Leaf(self.current().focus);
@@ -386,6 +389,11 @@ impl Tabs {
             dividers,
         );
         panes
+    }
+    pub fn without_tab(&self, id: Id) -> Self {
+        let mut preview = self.clone();
+        preview.take(Item::Tab(id));
+        preview
     }
     pub fn take(&mut self, item: Item) -> Tab {
         let id = item.id();

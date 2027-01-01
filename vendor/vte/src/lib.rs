@@ -118,6 +118,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             match self.state {
                 State::Ground => i += self.advance_ground(performer, &bytes[i..]),
                 State::CsiParam => i += self.advance_csi_params::<_, false>(performer, &bytes[i..]),
+                State::Apc => i += self.advance_apc(performer, &bytes[i..], false),
                 _ => {
                     // Inlining it results in worse codegen.
                     let byte = bytes[i];
@@ -154,6 +155,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             match self.state {
                 State::Ground => i += self.advance_ground(performer, &bytes[i..]),
                 State::CsiParam => i += self.advance_csi_params::<_, true>(performer, &bytes[i..]),
+                State::Apc => i += self.advance_apc(performer, &bytes[i..], true),
                 _ => {
                     // Inlining it results in worse codegen.
                     let byte = bytes[i];
@@ -164,6 +166,18 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         }
 
         i
+    }
+
+    fn advance_apc<P: Perform>(&mut self, performer: &mut P, bytes: &[u8], stop: bool) -> usize {
+        // Scan only up to the first ESC, CAN or SUB before checking for C1 ST.
+        let end = memchr::memchr3(0x1b, 0x18, 0x1a, bytes).unwrap_or(bytes.len());
+        let end = memchr::memchr(0x9c, &bytes[..end]).unwrap_or(end);
+        if end == 0 {
+            self.change_state(performer, bytes[0]);
+            1
+        } else {
+            performer.apc_put_slice(&bytes[..end], stop)
+        }
     }
 
     #[inline(always)]
@@ -180,6 +194,24 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             State::Escape => self.advance_esc(performer, byte),
             State::EscapeIntermediate => self.advance_esc_intermediate(performer, byte),
             State::OscString => self.advance_osc_string(performer, byte),
+            State::Apc => match byte {
+                0x1b => self.state = State::ApcEscape,
+                0x9c => {
+                    performer.apc_end(true);
+                    self.state = State::Ground;
+                },
+                0x18 | 0x1a => {
+                    performer.apc_end(false);
+                    self.anywhere(performer, byte);
+                },
+                _ => performer.apc_put(byte),
+            },
+            State::ApcEscape => {
+                performer.apc_end(byte == b'\\');
+                self.reset_params();
+                self.state = State::Escape;
+                self.advance_esc(performer, byte);
+            },
             State::SosPmApcString => self.anywhere(performer, byte),
             State::Ground | State::CsiParam => unreachable!(),
         }
@@ -341,7 +373,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         match byte {
             0x00..=0x17 | 0x19 | 0x1C..=0x7E => performer.put(byte),
             0x18 | 0x1A => {
-                performer.unhook();
+                performer.cancel_dcs();
                 performer.execute(byte);
                 self.state = State::Ground
             },
@@ -397,7 +429,8 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 self.osc_num_params = 0;
                 self.state = State::OscString
             },
-            0x5E..=0x5F => self.state = State::SosPmApcString,
+            0x5E => self.state = State::SosPmApcString,
+            0x5F => self.state = State::Apc,
             0x60..=0x7E => {
                 performer.esc_dispatch(self.intermediates(), self.ignoring, byte);
                 self.state = State::Ground
@@ -641,7 +674,10 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                     return match err.error_len() {
                         Some(len) => {
                             // Execute C1 escapes or emit replacement character.
-                            if len == 1 && bytes[valid_bytes] <= 0x9F {
+                            if len == 1 && bytes[valid_bytes] == 0x90 {
+                                self.reset_params();
+                                self.state = State::DcsEntry;
+                            } else if len == 1 && bytes[valid_bytes] <= 0x9F {
                                 performer.execute(bytes[valid_bytes]);
                             } else {
                                 performer.print('�');
@@ -868,6 +904,8 @@ enum State {
     Escape,
     EscapeIntermediate,
     OscString,
+    Apc,
+    ApcEscape,
     SosPmApcString,
     #[default]
     Ground,
@@ -926,6 +964,20 @@ pub trait Perform {
     /// The previously selected handler should be notified that the DCS has
     /// terminated.
     fn unhook(&mut self) {}
+
+    fn cancel_dcs(&mut self) { self.unhook(); }
+    fn apc_put(&mut self, _byte: u8) {}
+    /// Consume APC data up to a control sequence, respecting early termination.
+    fn apc_put_slice(&mut self, bytes: &[u8], stop: bool) -> usize {
+        for (i, &byte) in bytes.iter().enumerate() {
+            self.apc_put(byte);
+            if stop && self.terminated() {
+                return i + 1;
+            }
+        }
+        bytes.len()
+    }
+    fn apc_end(&mut self, _complete: bool) {}
 
     /// Dispatch an operating system command.
     fn osc_dispatch(&mut self, _params: &[&[u8]], _bell_terminated: bool) {}

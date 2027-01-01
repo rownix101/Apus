@@ -113,6 +113,19 @@ impl<T: Default> Row<T> {
 
 #[allow(clippy::len_without_is_empty)]
 impl<T> Row<T> {
+    /// Batch updates may advance the occupied prefix once for an entire run.
+    #[inline]
+    pub(crate) fn append_cells(&mut self, start: Column) -> (&mut [T], &mut usize) {
+        debug_assert!(start.0 >= self.occ);
+        (&mut self.inner[start.0..], &mut self.occ)
+    }
+
+    /// Cells at and beyond this index have the same reset value.
+    #[inline]
+    pub fn occupied_len(&self) -> usize {
+        self.occ
+    }
+
     #[inline]
     pub fn from_vec(vec: Vec<T>, occ: usize) -> Row<T> {
         Row { inner: vec, occ }

@@ -155,3 +155,71 @@ fn unchanged_titles_do_not_flood_the_window_queue() {
     assert_eq!(titles.len(), 3);
     assert_eq!(titles, ["building", "finished", "building"]);
 }
+
+#[test]
+fn color_and_cell_queries_preserve_order_and_snapshot_overrides() {
+    use alacritty_terminal::event::WindowSize;
+    let log = Log::default();
+    run(
+        &log,
+        b"\x1b]10;#123456\x07\x1b]10;?\x07\x1b[16t\x1b]110\x07\x1b]10;?\x1b\\\x1b[?u",
+    );
+    let theme = &apus::theme::THEMES[0];
+    let replies: Vec<_> = log
+        .0
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            Event::ColorRequest(index, reply) => Some(reply(theme.terminal_color(*index))),
+            Event::TextAreaSizeRequest(reply) => Some(reply(WindowSize {
+                num_lines: 8,
+                num_cols: 8,
+                cell_width: 13,
+                cell_height: 29,
+            })),
+            Event::PtyWrite(value) => Some(value.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        replies,
+        [
+            "\x1b]10;rgb:1212/3434/5656\x07",
+            "\x1b[6;29;13t",
+            "\x1b]10;rgb:d6d6/dede/efef\x1b\\",
+            "\x1b[?0u",
+        ]
+    );
+}
+
+#[test]
+fn kitty_all_flag_combinations_and_screen_stacks() {
+    use alacritty_terminal::{term::TermMode, vte::ansi::KeyboardModes};
+    for flags in 0..32 {
+        let log = Log::default();
+        let sequence = format!(
+            "\x1b[={flags}u\x1b[?u\x1b[?1049h\x1b[?u\x1b[>31u\x1b[=5;3u\x1b[?u\x1b[?1049l\x1b[?u\x1b[>u\x1b[?u\x1b[<u\x1b[?u"
+        );
+        let term = run(&log, sequence.as_bytes());
+        let replies: Vec<_> = log
+            .0
+            .borrow()
+            .iter()
+            .filter_map(|event| {
+                if let Event::PtyWrite(reply) = event {
+                    Some(reply.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            replies,
+            [flags, 0, 26, flags, 0, flags].map(|value| format!("\x1b[?{value}u"))
+        );
+        assert_eq!(
+            *term.mode() & TermMode::KITTY_KEYBOARD_PROTOCOL,
+            TermMode::from(KeyboardModes::from_bits_retain(flags))
+        );
+    }
+}

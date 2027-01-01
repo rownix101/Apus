@@ -31,6 +31,7 @@ mod emoji;
 mod row_pool;
 mod shell_wrap;
 pub mod color;
+pub mod graphics;
 pub mod search;
 
 /// Minimum number of columns.
@@ -269,6 +270,10 @@ impl TermDamageState {
 }
 
 pub struct Term<T> {
+    graphics: graphics::Graphics,
+    inactive_graphics: graphics::Graphics,
+    graphics_cell: [u32; 2],
+    pub graphics_bg: u32,
     /// Terminal focus controlling the cursor shape.
     pub is_focused: bool,
 
@@ -448,6 +453,10 @@ impl<T> Term<T> {
         let damage = TermDamageState::new(num_cols, num_lines);
 
         Term {
+            graphics: Default::default(),
+            inactive_graphics: Default::default(),
+            graphics_cell: [10, 22],
+            graphics_bg: 0,
             #[cfg(target_os = "linux")]
             shell_pty: None,
             shell_inside: None,
@@ -718,6 +727,7 @@ impl<T> Term<T> {
         let min_delta = cmp::min(0, num_lines as i32 - self.grid.cursor.point.line.0 - 1);
         delta = cmp::min(cmp::max(delta, min_delta), history_size as i32);
         self.vi_mode_cursor.point.line += delta;
+        self.graphics.shift(0, old_lines as i32, delta, history_size);
 
         let is_alt = self.mode.contains(TermMode::ALT_SCREEN);
         self.grid.resize(!is_alt, num_lines, num_cols);
@@ -770,6 +780,11 @@ impl<T> Term<T> {
             self.inactive_grid.reset_region(..);
         }
 
+        self.graphics.cancel();
+        mem::swap(&mut self.graphics, &mut self.inactive_graphics);
+        if !self.mode.contains(TermMode::ALT_SCREEN) {
+            self.graphics = Default::default();
+        }
         mem::swap(&mut self.keyboard_mode_stack, &mut self.inactive_keyboard_mode_stack);
         self.sync_keyboard_mode();
 
@@ -804,6 +819,7 @@ impl<T> Term<T> {
 
         // Scroll between origin and bottom
         self.grid.scroll_down(&region, lines);
+        self.graphics.shift(region.start.0, region.end.0, lines as i32, self.history_size());
         self.mark_fully_damaged();
     }
 
@@ -823,6 +839,7 @@ impl<T> Term<T> {
         self.selection = self.selection.take().and_then(|s| s.rotate(self, &region, lines as i32));
 
         self.grid.scroll_up(&region, lines);
+        self.graphics.shift(region.start.0, region.end.0, -(lines as i32), self.history_size());
 
         // Scroll vi mode cursor.
         let viewport_top = Line(-(self.grid.display_offset() as i32));
@@ -1379,6 +1396,27 @@ impl InputKind {
     }
 }
 
+// U+4E00..=U+9FFF have fixed widths in both UTF-8 and the terminal.
+// Starting at a character boundary in validated UTF-8, E4 B8..BF or
+// E5..E9 guarantees a whole three-byte ideograph. Stop before any other
+// scalar so the caller can handle combining marks and mixed widths.
+#[inline]
+fn append_ideographs(cells: &mut [Cell], text: &str) -> usize {
+    let mut used = 0;
+    for (pair, bytes) in cells.chunks_exact_mut(2).zip(text.as_bytes().chunks_exact(3)) {
+        let [a, b, c] = [bytes[0], bytes[1], bytes[2]];
+        if !(0xe5..=0xe9).contains(&a) && !(a == 0xe4 && b >= 0xb8) {
+            break;
+        }
+        let cp = ((a as u32 & 15) << 12) | ((b as u32 & 63) << 6) | (c as u32 & 63);
+        pair[0].c = char::from_u32(cp).unwrap();
+        pair[0].flags = Flags::WIDE_CHAR;
+        pair[1].flags = Flags::WIDE_CHAR_SPACER;
+        used += 2;
+    }
+    used
+}
+
 // Share one 128 KiB table for the basic and supplementary multilingual
 // planes. Higher planes use the same classifier directly.
 static INPUT_KINDS: std::sync::LazyLock<Box<[InputKind]>> = std::sync::LazyLock::new(|| {
@@ -1388,6 +1426,18 @@ static INPUT_KINDS: std::sync::LazyLock<Box<[InputKind]>> = std::sync::LazyLock:
 });
 
 impl<T: EventListener> Handler for Term<T> {
+    fn kitty_graphics(&mut self, payload: Option<&[u8]>) {
+        self.process_kitty(payload);
+    }
+
+    fn sixel(&mut self, aspect: u16, transparent: bool, payload: &[u8]) {
+        self.process_sixel(aspect, transparent, payload);
+    }
+
+    fn graphics_attributes(&mut self, item: u16, action: u16) {
+        self.report_graphics(item, action);
+    }
+
     fn input_text(&mut self, text: &str) {
         // A UTF-8 read may contain entire ASCII lines. DEL still needs
         // scalar handling since it does not occupy a cell.
@@ -1465,6 +1515,42 @@ impl<T: EventListener> Handler for Term<T> {
                 // As in input_ascii, the untouched suffix has uniform style.
                 let same_style = flags.is_empty() && fg == Color::Named(NamedColor::Foreground)
                     && row[point.column].bg == bg;
+                if same_style {
+                    // Common case: append ordinary text to a cleared suffix.
+                    // Keep grapheme extension and styling off this hot path.
+                    let (cells, occupied) = row.append_cells(col);
+                    let mut used = 0;
+                    if ('\u{4e00}'..='\u{9fff}').contains(&first) && cells.len() >= 2 {
+                        let start = text.len() - chars.as_str().len() - first.len_utf8();
+                        let run = &text[start..];
+                        used = append_ideographs(cells, run);
+                        chars = run[used / 2 * 3..].chars();
+                        next = chars.next();
+                    }
+                    while let Some(c) = next {
+                        if used == cells.len() {
+                            break;
+                        }
+                        match kinds.get(c as usize) {
+                            Some(InputKind::Narrow) => {
+                                cells[used].c = c;
+                                used += 1;
+                            },
+                            Some(InputKind::Wide) if used + 1 < cells.len() => {
+                                cells[used].c = c;
+                                cells[used].flags = Flags::WIDE_CHAR;
+                                cells[used + 1].flags = Flags::WIDE_CHAR_SPACER;
+                                used += 2;
+                            },
+                            _ => break,
+                        }
+                        next = chars.next();
+                    }
+                    col += used;
+                    if used != 0 {
+                        *occupied = col.0;
+                    }
+                }
                 while let Some(c) = next {
                     // Only compose with a base written in this run. A prior PTY
                     // read or an edit may require scalar cursor and wrap handling.
@@ -1810,7 +1896,7 @@ impl<T: EventListener> Handler for Term<T> {
         match intermediate {
             None => {
                 trace!("Reporting primary device attributes");
-                let text = String::from("\x1b[?6c");
+                let text = String::from("\x1b[?62;4c");
                 self.event_proxy.send_event(Event::PtyWrite(text));
             },
             Some('>') => {
@@ -2263,9 +2349,12 @@ impl<T: EventListener> Handler for Term<T> {
         trace!("Requested write of escape sequence for color code {prefix}: color[{index}]");
 
         let terminator = terminator.to_owned();
+        // Snapshot the override before the next OSC can reset it.
+        let current = self.colors[index];
         self.event_proxy.send_event(Event::ColorRequest(
             index,
-            Arc::new(move |color| {
+            Arc::new(move |fallback| {
+                let color = current.unwrap_or(fallback);
                 format!(
                     "\x1b]{};rgb:{1:02x}{1:02x}/{2:02x}{2:02x}/{3:02x}{3:02x}{4}",
                     prefix, color.r, color.g, color.b, terminator
@@ -2336,6 +2425,7 @@ impl<T: EventListener> Handler for Term<T> {
     #[inline]
     fn clear_screen(&mut self, mode: ansi::ClearMode) {
         trace!("Clearing screen: {mode:?}");
+        self.graphics.erase(&mode, self.grid.cursor.point);
         let bg = self.grid.cursor.template.bg;
 
         let screen_lines = self.screen_lines();
@@ -2420,6 +2510,8 @@ impl<T: EventListener> Handler for Term<T> {
     /// Reset all important fields in the term struct.
     #[inline]
     fn reset_state(&mut self) {
+        self.graphics = Default::default();
+        self.inactive_graphics = Default::default();
         self.shell_inside = None;
         if self.mode.contains(TermMode::ALT_SCREEN) {
             mem::swap(&mut self.grid, &mut self.inactive_grid);
@@ -2530,6 +2622,9 @@ impl<T: EventListener> Handler for Term<T> {
 
         trace!("Setting private mode: {mode:?}");
         match mode {
+            NamedPrivateMode::SixelCursorRight => self.graphics.cursor_right = true,
+            NamedPrivateMode::SixelPrivatePalette => self.graphics.private_palette = true,
+            NamedPrivateMode::SixelDisplay => self.graphics.display_mode = true,
             NamedPrivateMode::UrgencyHints => self.mode.insert(TermMode::URGENCY_HINTS),
             NamedPrivateMode::SwapScreenAndSetRestoreCursor => {
                 if !self.mode.contains(TermMode::ALT_SCREEN) {
@@ -2597,6 +2692,9 @@ impl<T: EventListener> Handler for Term<T> {
 
         trace!("Unsetting private mode: {mode:?}");
         match mode {
+            NamedPrivateMode::SixelCursorRight => self.graphics.cursor_right = false,
+            NamedPrivateMode::SixelPrivatePalette => self.graphics.private_palette = false,
+            NamedPrivateMode::SixelDisplay => self.graphics.display_mode = false,
             NamedPrivateMode::UrgencyHints => self.mode.remove(TermMode::URGENCY_HINTS),
             NamedPrivateMode::SwapScreenAndSetRestoreCursor => {
                 if self.mode.contains(TermMode::ALT_SCREEN) {
@@ -2646,6 +2744,9 @@ impl<T: EventListener> Handler for Term<T> {
         trace!("Reporting private mode {mode:?}");
         let state = match mode {
             PrivateMode::Named(mode) => match mode {
+                NamedPrivateMode::SixelCursorRight => self.graphics.cursor_right.into(),
+                NamedPrivateMode::SixelPrivatePalette => self.graphics.private_palette.into(),
+                NamedPrivateMode::SixelDisplay => self.graphics.display_mode.into(),
                 NamedPrivateMode::CursorKeys => self.mode.contains(TermMode::APP_CURSOR).into(),
                 NamedPrivateMode::Origin => self.mode.contains(TermMode::ORIGIN).into(),
                 NamedPrivateMode::LineWrap => self.mode.contains(TermMode::LINE_WRAP).into(),
@@ -2855,6 +2956,13 @@ impl<T: EventListener> Handler for Term<T> {
             trace!("Title '{popped:?}' popped from stack");
             self.set_title(popped);
         }
+    }
+
+    #[inline]
+    fn cell_size_pixels(&mut self) {
+        self.event_proxy.send_event(Event::TextAreaSizeRequest(Arc::new(|size| {
+            format!("\x1b[6;{};{}t", size.cell_height, size.cell_width)
+        })));
     }
 
     #[inline]

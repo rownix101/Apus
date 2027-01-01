@@ -135,3 +135,72 @@ fn shutdown_wakes_a_hung_up_reader() {
     assert!(until(Duration::from_millis(700), || reader.is_finished()));
     drop(reader.join().unwrap());
 }
+
+#[test]
+fn short_input_respects_resizes_and_paste_backpressure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let options = tty::Options {
+        shell: Some(tty::Shell::new(
+            "/bin/sh".into(),
+            vec![
+                "-ec".into(),
+                // Leave the slave unread until the master has a partial write.
+                r#"stty raw -echo
+                : > ready
+                dd bs=1 count=1 of=first 2>/dev/null
+                dd bs=1 count=1 of=second 2>/dev/null
+                stty size > size
+                while [ ! -f drain ]; do sleep 0.01; done
+                dd bs=262148 iflag=fullblock count=1 of=body 2>/dev/null"#
+                    .into(),
+            ],
+        )),
+        working_directory: Some(path.to_path_buf()),
+        ..Default::default()
+    };
+    let size = WindowSize {
+        num_cols: 80,
+        num_lines: 24,
+        cell_width: 10,
+        cell_height: 20,
+    };
+    let term = Arc::new(FairMutex::new(Term::new(
+        Default::default(),
+        &TermSize::new(80, 24),
+        VoidListener,
+    )));
+    let pty = tty::new(&options, size, 0).unwrap();
+    let io = EventLoop::new(term, VoidListener, pty, true, false).unwrap();
+    let tx = io.channel();
+    let wait = |name| assert!(until(Duration::from_secs(3), || path.join(name).exists()));
+    wait("ready");
+    // With no reader thread yet, only the nonblocking path can deliver 'a'.
+    tx.send(Msg::Input(b"a".as_slice().into())).unwrap();
+    wait("first");
+    tx.send(Msg::Resize(WindowSize {
+        num_cols: 99,
+        ..size
+    }))
+    .unwrap();
+    tx.send(Msg::Input(b"b".as_slice().into())).unwrap();
+    let mut expected = vec![b'x'; 256 * 1024];
+    tx.send(Msg::Input(expected.clone().into())).unwrap();
+    let reader = io.spawn();
+    wait("size");
+    for byte in b"tail" {
+        tx.clone().send(Msg::Input(vec![*byte].into())).unwrap();
+    }
+    fs::write(path.join("drain"), []).unwrap();
+    assert!(until(Duration::from_secs(3), || reader.is_finished()));
+    drop(reader.join().unwrap());
+    expected.extend(b"tail");
+    assert_eq!(fs::read(path.join("first")).unwrap(), b"a");
+    assert_eq!(fs::read(path.join("second")).unwrap(), b"b");
+    assert_eq!(
+        fs::read_to_string(path.join("size")).unwrap().trim(),
+        "24 99"
+    );
+    assert!(fs::read(path.join("body")).unwrap() == expected);
+    assert!(tx.send(Msg::Input(b"c".as_slice().into())).is_err());
+}

@@ -155,7 +155,7 @@ fn duplicate_resize_skips_swapchain_rebuild_but_restore_does_not() {
             .unwrap(),
     );
     let weak = Arc::downgrade(&window);
-    let mut gpu = apus::block_on(Gpu::new(window)).unwrap();
+    let mut gpu = apus::block_on(Gpu::new(window, None)).unwrap();
     let size = gpu.size();
     let start = Instant::now();
     let changes = (0..32).filter(|_| gpu.resize(size).is_some()).count();
@@ -208,7 +208,7 @@ fn wayland_previews_share_device_and_release_windows() {
             .unwrap(),
         );
         let weak = Arc::downgrade(&window);
-        (apus::block_on(Gpu::new(window)).unwrap(), weak)
+        (apus::block_on(Gpu::new(window, None)).unwrap(), weak)
     };
     let (main, owner) = create();
     let lifetime = Rc::downgrade(&main.graphics);

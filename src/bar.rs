@@ -34,7 +34,9 @@ impl Bar {
         self.start + (x / (self.width * W)) as usize
     }
     fn close_width(&self) -> u32 {
-        self.width.saturating_sub(3).min(3)
+        // Reserve enough cells for the largest visible number before padding the button.
+        let digits = (self.start + self.count).ilog10() + 1;
+        self.width.saturating_sub(digits.max(3)).min(3)
     }
     pub fn close_hit(&self, x: u32) -> Option<usize> {
         let col = x / W;
@@ -105,12 +107,14 @@ impl<'a> Labels<'a> {
         title: impl Fn(Id) -> String,
     ) -> Self {
         let cols = width.div_ceil(W).max(1);
-        let show_tabs = !tabs.hide_bar;
+        // Dragging the last tab across windows leaves a mapped, blank origin.
+        let current = tabs.list.get(tabs.active);
+        let show_tabs = !tabs.hide_bar && current.is_some();
         let mut lines = Vec::new();
         if show_tabs {
             lines.push(0);
         }
-        if tabs.current().headers() {
+        if current.is_some_and(Tab::headers) {
             lines.extend(panes.iter().map(|p| p.body.y / H - 1));
         }
         let overlay = command.map_or(0, |(_, themes)| themes.len() + 2);
@@ -124,8 +128,8 @@ impl<'a> Labels<'a> {
             decorations: Vec::new(),
             foreground: Vec::new(),
             split_preview: None,
-            focus: tabs.current().focus,
-            gutter: if tabs.current().headers() {
+            focus: current.map_or(0, |tab| tab.focus),
+            gutter: if current.is_some_and(Tab::headers) {
                 theme.bar
             } else {
                 theme.bg
@@ -136,8 +140,11 @@ impl<'a> Labels<'a> {
             lines,
             cells: vec![[' ' as u32, theme.fg, theme.bar, 0]; (cols * rows) as usize],
         };
-        let bar = Bar::new(tabs, width);
-        if show_tabs {
+        let bar = show_tabs.then(|| Bar::new(tabs, width));
+        if let Some(bar) = &bar {
+            let close_width = bar.close_width();
+            let content = bar.width - close_width;
+            let close = if close_width == 3 { " × " } else { "×" };
             for i in bar.start..bar.start + bar.count {
                 let tab = &tabs.list[i];
                 let id = tab.focus;
@@ -147,9 +154,15 @@ impl<'a> Labels<'a> {
                 let fg = if active { theme.fg } else { theme.muted };
                 let badge = if active { (theme.accent, bg) } else { (fg, bg) };
                 let num = format!(" {} ", i + 1);
-                let content = bar.width - bar.close_width();
-                let n = (num.len() as u32).min(content);
-                labels.label(x, 0, n, badge, &num);
+                let digits = num.trim();
+                let (text, n) = if digits.len() > content as usize {
+                    ("…", content)
+                } else if digits.len() == content as usize {
+                    (digits, content)
+                } else {
+                    (num.as_str(), (num.len() as u32).min(content))
+                };
+                labels.label(x, 0, n, badge, text);
                 let prefix = if tab.maximized {
                     "↗ "
                 } else if tab.split() {
@@ -164,8 +177,7 @@ impl<'a> Labels<'a> {
                     (fg, bg),
                     &format!("{prefix}{}", title(id)),
                 );
-                let close = if bar.close_width() == 3 { " × " } else { "×" };
-                labels.label(x + content, 0, bar.close_width(), (theme.muted, bg), close);
+                labels.label(x + content, 0, close_width, (theme.muted, bg), close);
             }
             let plus = bar.plus();
             labels.label(
@@ -204,7 +216,7 @@ impl<'a> Labels<'a> {
                 _ => None,
             };
             let r = p.body;
-            if tabs.current().headers() {
+            if current.is_some_and(Tab::headers) {
                 let c = p.content;
                 let dx = c.x - r.x;
                 let dy = c.y - r.y;
@@ -245,7 +257,7 @@ impl<'a> Labels<'a> {
                         marker,
                     );
                 }
-            } else if show_tabs
+            } else if let Some(bar) = &bar
                 && (bar.start..bar.start + bar.count).contains(&tabs.active)
                 && let Some(text) = preview
             {
@@ -354,6 +366,29 @@ impl<'a> Labels<'a> {
 mod tests {
     use super::*;
     #[test]
+    fn cross_window_drag_hides_the_tab_and_its_panes_until_cancel() {
+        let mut source = Tabs::default();
+        source.put(Tab::single(1), Place::Bar(0));
+        source.put(Tab::single(2), Place::Split(1, Side::Right));
+        source.put(Tab::single(3), Place::Bar(1));
+        let preview = source.without_tab(3);
+        assert_eq!(preview.list.len(), 1);
+        assert_eq!(preview.current().focus, 2);
+        assert_eq!(preview.panes(800, 600).len(), 2);
+        assert_eq!(source.current().focus, 3);
+        assert_eq!(source.list.len(), 2);
+
+        let empty = preview.without_tab(2);
+        assert!(empty.panes(800, 600).is_empty());
+        let labels = Labels::build(&empty, 800, &[], None, Default::default(), None, |_| {
+            panic!("dragged tab must not be painted")
+        });
+        assert!(labels.lines.is_empty());
+        assert!(labels.cells.is_empty());
+        assert_eq!(preview.panes(800, 600).len(), 2);
+    }
+
+    #[test]
     fn hidden_bar_reclaims_row_and_keeps_menu_and_split_headers() {
         let mut tabs = Tabs::default();
         tabs.put(Tab::single(1), Place::Bar(0));
@@ -399,6 +434,43 @@ mod tests {
         tabs.put(Tab::single(2), Place::Split(1, Side::Right));
         assert_eq!(build(&tabs, None).lines, [0]);
         assert!(tabs.panes(800, 600).iter().all(|p| p.body.y == H));
+    }
+
+    #[test]
+    fn narrow_tabs_keep_numbers_distinct() {
+        for (number, cols, expected) in [
+            (99, 6, " 99 × "),
+            (100, 6, "100 × "),
+            (100, 7, " 100 × "),
+            (100, 3, "100"),
+            (100, 2, "… "),
+            (1000, 6, "1000× "),
+        ] {
+            let tabs = Tabs {
+                hide_bar: false,
+                bar_start: None,
+                list: (1..=number).map(Tab::single).collect(),
+                active: number - 1,
+            };
+            let width = (cols + 3) * W;
+            let bar = Bar::new(&tabs, width);
+            let labels = Labels::build(&tabs, width, &[], None, Default::default(), None, |_| {
+                "title".into()
+            });
+            let text: String = labels.cells[..cols as usize]
+                .iter()
+                .map(|cell| char::from_u32(cell[0]).unwrap())
+                .collect();
+            assert_eq!(text, expected);
+            for (col, ch) in text.chars().enumerate() {
+                let hit = bar.close_hit(col as u32 * W);
+                if ch == '×' {
+                    assert_eq!(hit, Some(tabs.active));
+                } else if ch.is_ascii_digit() {
+                    assert_eq!(hit, None);
+                }
+            }
+        }
     }
 
     #[test]

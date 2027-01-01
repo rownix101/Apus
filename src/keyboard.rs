@@ -26,6 +26,12 @@ fn numbered_tabs_require_alt_only() {
     assert_eq!(tab_index(Code(Digit1), alt | ModifiersState::CONTROL), None);
 }
 
+mod codes;
+mod kitty;
+mod locks;
+pub use kitty::{KeyboardState, encode_event, ime_commit, tracks_release};
+pub use locks::X11Locks;
+
 // xterm encodes modifiers inside CSI sequences. Prefix ordinary text with
 // ESC for Alt, but never prefix a modified CSI a second time.
 pub fn encode(

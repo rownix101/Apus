@@ -9,7 +9,7 @@ use alacritty_terminal::{
         LineDamageBounds, TermDamage, TermMode,
         cell::{Cell, Flags},
     },
-    vte::ansi::{Color, CursorShape},
+    vte::ansi::{Color, CursorShape, NamedColor, Rgb},
 };
 use alacritty_terminal::{index::Line, selection::SelectionRange};
 use std::{ops::Range, time::Instant};
@@ -30,6 +30,20 @@ const PALETTE: [u32; 256] = {
     palette
 };
 
+impl Theme {
+    pub fn terminal_color(&self, index: usize) -> Rgb {
+        let color = match u8::try_from(index) {
+            Ok(n) => Color::Indexed(n),
+            Err(_) if index == NamedColor::Background as usize => {
+                Color::Named(NamedColor::Background)
+            }
+            Err(_) => Color::Named(NamedColor::Foreground),
+        };
+        let [_, r, g, b] = rgb(color, self).to_be_bytes();
+        Rgb { r, g, b }
+    }
+}
+
 #[inline]
 fn rgb(c: Color, theme: &Theme) -> u32 {
     match c {
@@ -45,6 +59,8 @@ fn rgb(c: Color, theme: &Theme) -> u32 {
     }
 }
 
+pub(crate) mod patch;
+
 pub type Word = [u32; 4];
 const META: usize = 2;
 
@@ -54,7 +70,7 @@ pub type Packed = [u32; 2];
 pub const HEADER: usize = 4;
 const _: () = assert!(crate::font::SLOTS <= 8192);
 
-fn pack_header([size, [skip, x, y, layout]]: [Word; META]) -> [Packed; HEADER] {
+pub(crate) fn pack_header([size, [skip, x, y, layout]]: [Word; META]) -> [Packed; HEADER] {
     // Keep the animated cursor in its own word so a tick uploads only 8 bytes.
     [
         [size[0], size[1]],
@@ -292,7 +308,7 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, motion: &mut Motion, now: Inst
     cells
 }
 
-fn glyph(fonts: &mut Fonts, mut data: Word) -> Packed {
+pub(crate) fn glyph(fonts: &mut Fonts, mut data: Word) -> Packed {
     let slot = fonts.glyph_slot(crate::font::key(&data));
     // Blank tiles have no second half. Reserve that combination for missing
     // glyphs so atlas overflow never silently turns text into spaces.
@@ -426,6 +442,7 @@ pub struct Screen {
     // Dirty ranges in raw, without the two metadata words.
     spans: Vec<Range<usize>>,
     pub rects: Vec<Rect>,
+    pub input_style: Option<[u32; 3]>,
     changed: usize,
     pub reset: bool,
 }
@@ -470,6 +487,14 @@ impl Screen {
         if theme_changed {
             self.theme = motion.theme.clone();
         }
+        // The next character inherits the SGR template, which may differ
+        // from the blank cell underneath the caret.
+        self.input_style = if next.cursor.is_some() || motion.typing(now) {
+            let [_, fg, bg, flags] = word(&grid.cursor.template, 0, &motion.theme, false);
+            matches!(flags, 0 | 4).then_some([fg, bg, flags])
+        } else {
+            None
+        };
         self.collect_damage(term, next, layout.is_some() || self.reflowed);
         self.reflowed = layout.is_some();
         // Navigation can arrive while PTY output is still pending. Only reuse
@@ -542,7 +567,8 @@ impl Screen {
     fn refresh_rows(&mut self, grid: &Grid<Cell>, next: View) {
         let (rows, cols) = (next.rows, next.cols);
         for b in &self.bounds {
-            let source = &grid[Line(b.line as i32 - next.offset)][..];
+            let row = &grid[Line(b.line as i32 - next.offset)];
+            let source = &row[..];
             let base = ((b.line + self.head) % (rows + 1)) * cols;
             // Overwriting either half of a double-width glyph can clear its neighbour.
             let mut start = b.left.saturating_sub(1).min(cols);
@@ -565,7 +591,13 @@ impl Screen {
             };
             let fresh = &mut self.scratch[start..end];
             let selected = next.selected_columns(b.line, source);
-            for (i, (cell, out)) in source[start..end].iter().zip(fresh.iter_mut()).enumerate() {
+            // Reset leaves a uniform blank suffix. Resolve its colors once
+            // unless selection may split it into differently colored runs.
+            let stop = row.occupied_len().max(selected.end).clamp(start, end);
+            if stop < end {
+                fresh[stop - start..].fill(word(&source[stop], 0, &self.theme, false));
+            }
+            for (i, (cell, out)) in source[start..stop].iter().zip(fresh.iter_mut()).enumerate() {
                 *out = word(cell, left, &self.theme, selected.contains(&(start + i)));
                 left = out[0];
             }

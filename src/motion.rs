@@ -226,6 +226,10 @@ impl Motion {
 
     // A redraw can precede the echo, and a shell may repaint in multiple writes.
     // Keep the caret aligned through that burst without scheduling a timer.
+    pub fn typing(&self, now: Instant) -> bool {
+        self.typing_until.is_some_and(|until| now < until)
+    }
+
     pub fn keyboard_input(&mut self, typing: bool, now: Instant) {
         self.typing_until = typing.then(|| now + std::time::Duration::from_millis(100));
     }
@@ -245,7 +249,7 @@ impl Motion {
         if step == 0. {
             return to;
         }
-        if self.typing_until.is_some_and(|until| now < until) {
+        if self.typing(now) {
             self.snap_cursor();
         }
         let c = self.cursor.get_or_insert(Cursor {

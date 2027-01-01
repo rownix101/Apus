@@ -242,6 +242,8 @@ fn parse_number(input: &[u8]) -> Option<u8> {
 /// Internal state for VTE processor.
 #[derive(Debug, Default)]
 struct ProcessorState<T: Timeout> {
+    graphics: Vec<u8>,
+    sixel: Option<(u16, bool)>,
     /// Last processed character for repetition.
     preceding_char: Option<char>,
 
@@ -493,6 +495,10 @@ pub trait Timeout: Default {
 /// XXX Should probably not provide default impls for everything, but it makes
 /// writing specific handler impls for tests far easier.
 pub trait Handler {
+    fn kitty_graphics(&mut self, _payload: Option<&[u8]>) {}
+    fn sixel(&mut self, _aspect: u16, _transparent: bool, _payload: &[u8]) {}
+    fn graphics_attributes(&mut self, _item: u16, _action: u16) {}
+
     /// OSC to set window title.
     fn set_title(&mut self, _: Option<String>) {}
 
@@ -704,6 +710,9 @@ pub trait Handler {
 
     /// Pop the last title from the stack.
     fn pop_title(&mut self) {}
+
+    /// Report character cell size in pixels.
+    fn cell_size_pixels(&mut self) {}
 
     /// Report text area size in pixels.
     fn text_area_size_pixels(&mut self) {}
@@ -917,6 +926,9 @@ impl PrivateMode {
             7 => Self::Named(NamedPrivateMode::LineWrap),
             12 => Self::Named(NamedPrivateMode::BlinkingCursor),
             25 => Self::Named(NamedPrivateMode::ShowCursor),
+            8452 => Self::Named(NamedPrivateMode::SixelCursorRight),
+            1070 => Self::Named(NamedPrivateMode::SixelPrivatePalette),
+            80 => Self::Named(NamedPrivateMode::SixelDisplay),
             1000 => Self::Named(NamedPrivateMode::ReportMouseClicks),
             1002 => Self::Named(NamedPrivateMode::ReportCellMouseMotion),
             1003 => Self::Named(NamedPrivateMode::ReportAllMouseMotion),
@@ -967,6 +979,9 @@ pub enum NamedPrivateMode {
     LineWrap = 7,
     BlinkingCursor = 12,
     ShowCursor = 25,
+    SixelCursorRight = 8452,
+    SixelPrivatePalette = 1070,
+    SixelDisplay = 80,
     ReportMouseClicks = 1000,
     ReportCellMouseMotion = 1002,
     ReportAllMouseMotion = 1003,
@@ -1339,20 +1354,47 @@ where
 
     #[inline]
     fn hook(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
-        debug!(
-            "[unhandled hook] params={:?}, ints: {:?}, ignore: {:?}, action: {:?}",
-            params, intermediates, ignore, action
-        );
+        if action == 'q' && !ignore && intermediates.is_empty() {
+            let mut values = params.iter().map(|p| p[0]);
+            self.state.sixel = Some((values.next().unwrap_or(0), values.next() == Some(1)));
+        }
     }
 
-    #[inline]
     fn put(&mut self, byte: u8) {
-        debug!("[unhandled put] byte={:?}", byte);
+        if self.state.sixel.is_some() {
+            if self.state.graphics.len() < 16 * 1024 * 1024 {
+                self.state.graphics.push(byte);
+            } else {
+                self.cancel_dcs();
+            }
+        }
     }
 
-    #[inline]
+    fn cancel_dcs(&mut self) {
+        self.state.sixel = None;
+        self.state.graphics.clear();
+    }
+
     fn unhook(&mut self) {
-        debug!("[unhandled unhook]");
+        if let Some((aspect, transparent)) = self.state.sixel.take() {
+            self.handler.sixel(aspect, transparent, &self.state.graphics);
+            self.state.graphics.clear();
+        }
+    }
+
+    fn apc_put_slice(&mut self, bytes: &[u8], _stop: bool) -> usize {
+        // APC data cannot trigger termination. Keep one excess byte to flag overflow.
+        let remaining = (1024 * 1024 + 1usize).saturating_sub(self.state.graphics.len());
+        self.state.graphics.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+        bytes.len()
+    }
+
+    fn apc_end(&mut self, complete: bool) {
+        if let Some(data) = self.state.graphics.strip_prefix(b"G") {
+            let valid = complete && data.len() < 1024 * 1024;
+            self.handler.kitty_graphics(valid.then_some(data));
+        }
+        self.state.graphics.clear();
     }
 
     #[inline]
@@ -1763,11 +1805,13 @@ where
 
                 handler.set_scrolling_region(top, bottom);
             },
+            ('S', [b'?']) => handler.graphics_attributes(next_param_or(0), next_param_or(0)),
             ('S', []) => handler.scroll_up(next_param_or(1) as usize),
             ('s', []) => handler.save_cursor_position(),
             ('T', []) => handler.scroll_down(next_param_or(1) as usize),
             ('t', []) => match next_param_or(1) as usize {
                 14 => handler.text_area_size_pixels(),
+                16 => handler.cell_size_pixels(),
                 18 => handler.text_area_size_chars(),
                 22 => handler.push_title(),
                 23 => handler.pop_title(),

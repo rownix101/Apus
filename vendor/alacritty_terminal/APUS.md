@@ -22,6 +22,11 @@ runs one row at a time. A lazy 128 KiB table shared by all sessions stores
 widths and emoji handling for the first two Unicode planes. Higher planes
 use the same classifier directly. Cells in the untouched suffix of a row
 reuse matching foreground, background and style.
+For default-style appends, src/grid/row.rs exposes the cleared suffix
+and lets the caller advance the occupied prefix once per run. The common
+U+4E00..U+9FFF range is decoded in fixed three-byte, two-cell steps only
+after UTF-8 validation. Other widths and cluster extensions are handled
+at the first nonmatching scalar.
 
 Overwrites batch complete wide pairs and clear stale cell extras.
 Partial pairs, previous-line wrap cleanup and emoji composition during
@@ -38,9 +43,17 @@ dispatched in order without re-scanning for printable text. Full
 line erasure uses Row::reset. In src/grid/row.rs, growing a row marks the
 old cells occupied so the untouched suffix has a uniform background.
 
-On Linux, src/event_loop.rs tries a nonblocking PTY write on channel-only
-wakeups before registering writable interest. Pending bytes continue through
-the existing poll loop when the PTY cannot accept the entire write.
+On Linux, src/tty/unix.rs clones the nonblocking PTY master for short
+writes in src/event_loop.rs. A sender holds a weak reference and can write
+up to 64 bytes immediately when no messages are pending. A partial write
+queues its remainder. Queued writes and resizes stay pending until handled
+so later keys cannot overtake them. Channel-only wakeups still try a write
+before registering writable interest.
+
+src/term/graphics/kitty.rs decodes complete Base64 groups during multipart
+transfers and defers split groups and padding to the final decode. The
+encoded length limit applies across chunks. Term::receiving_image lets the
+window prepare a surface while waiting for the rest of an image.
 
 src/tty/unix.rs removes ALACRITTY_WINDOW_ID from child sessions so terminal
 detectors can identify Apus using TERM_PROGRAM and TERM_PROGRAM_VERSION.
@@ -87,3 +100,11 @@ the grid's target offset. Term::damage keeps its original behavior.
 Apus disables the optional regex-search feature. Bracket matching, semantic
 selection and line navigation remain available without regex-automata.
 The terminfo lookup uses std::env::home_dir directly on Linux.
+
+On Linux, sustained PTY reads can overlap with parsing on a per-session
+worker (src/event_loop/bulk.rs). Five reusable 80 KiB buffers allow four
+outstanding chunks and one active read. Each 64 KiB target has 16 KiB
+of headroom for the last read. The reader stops dispatching after about
+2 MiB or 5 ms, then drains pending work. The same VTE processor returns before
+the next poll. Interactive input and reference recording use inline parsing.
+Row::occupied_len exposes the start of the uniform suffix for screen capture.

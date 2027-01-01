@@ -8,18 +8,22 @@ mod fontconfig;
 pub use font::prewarm_fonts;
 mod gpu;
 pub mod i18n;
+mod images;
 mod upload;
 pub use upload::UploadMode;
 pub mod motion;
 mod screen;
 
-pub use gpu::{Decoration, FrameStats, Mode, Renderer};
+pub use gpu::{Decoration, FrameStats, Mode, Renderer, read_bgra};
 pub const CELL_WIDTH: u32 = 10;
 pub const CELL_HEIGHT: u32 = 22;
 
 #[cfg(test)]
 mod motion_gpu_test;
-pub use screen::Rect;
+pub use screen::{
+    Rect,
+    patch::{Blit, Presented},
+};
 pub mod config;
 mod pipeline;
 pub mod theme;

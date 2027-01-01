@@ -1,3 +1,4 @@
+mod typing;
 use crate::font::{EDGE_CACHE_BYTES, Fonts, SLOTS};
 use crate::screen::{self, HEADER, Packed};
 use crate::{CellSize, UploadMode, upload::Uploads};
@@ -56,10 +57,58 @@ fn glyph_atlas(device: &Device, slots: usize, mode: Mode, cell: CellSize) -> Buf
     })
 }
 
+/// Copy a region of an 8-bit BGRA texture without waiting for the GPU.
+/// The callback receives the padded rows and their stride, in bytes.
+pub fn read_bgra(
+    device: &Device,
+    encoder: &mut CommandEncoder,
+    texture: &Texture,
+    rect: screen::Rect,
+    ready: impl FnOnce(&[u8], u32) + Send + 'static,
+) {
+    let pitch = (rect.width * 4).next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = device.create_buffer(&BufferDescriptor {
+        label: Some("window pixels"),
+        size: u64::from(pitch) * u64::from(rect.height),
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            origin: Origin3d {
+                x: rect.x,
+                y: rect.y,
+                z: 0,
+            },
+            ..texture.as_image_copy()
+        },
+        TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: TexelCopyBufferLayout {
+                bytes_per_row: Some(pitch),
+                ..Default::default()
+            },
+        },
+        Extent3d {
+            width: rect.width,
+            height: rect.height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let read = buffer.clone();
+    encoder.map_buffer_on_submit(&buffer, MapMode::Read, .., move |result| {
+        if result.is_ok() {
+            ready(&read.slice(..).get_mapped_range(), pitch);
+        }
+    });
+}
+
 pub struct Renderer {
     cell: CellSize,
     mode: Mode,
     screen: screen::Screen,
+    images: crate::images::Images,
+    letters: Option<typing::Tiles>,
     retained: Option<Texture>,
     valid: bool,
     grid_stale: bool,
@@ -137,11 +186,50 @@ impl Renderer {
     /// Reassign a renderer on the same device, font family and cell size.
     /// The next capture must ignore damage hints from the previous terminal.
     pub fn reset_for_pane(&mut self) {
+        self.images.clear();
         self.screen.invalidate();
         self.full_snapshot.clear();
         self.labels_resident = false;
         self.valid = false;
         self.grid_stale = true;
+    }
+
+    /// Plan an update from the last completed window frame. A failed plan
+    /// still records this frame as the next potential source for reuse.
+    pub fn window_patch(
+        &mut self,
+        area: screen::Rect,
+        previous: &mut Option<crate::Presented>,
+        reusable: bool,
+        ops: &mut Vec<crate::Blit>,
+    ) -> Option<screen::Rect> {
+        let old = previous.take();
+        let sprite = self.images.frame(area)?;
+        *previous = self.screen.frame(area, sprite);
+        if !reusable
+            || self.mode != Mode::Incremental
+            || self.screen.reset
+            || !self.fonts.jobs.is_empty()
+            || self.fonts.new_colors != 0
+        {
+            return None;
+        }
+        let bounds = self.screen.patch(&old?, previous.as_ref()?, ops, |word| {
+            self.letters.as_ref()?.get(&self.device, word)
+        })?;
+        // CPU cells were prepared as usual. A subsequent Vulkan frame must
+        // resync any text or cursor damage that bypassed its retained grid.
+        if !self.screen.rects.is_empty() {
+            self.grid_stale = true;
+            self.valid = false;
+        }
+        Some(bounds)
+    }
+
+    pub fn labels_match(&self, cols: u32, rows: u32, words: &[screen::Word], bg: u32) -> bool {
+        self.labels_resident
+            && self.full_snapshot[0] == [cols, rows, bg, self.format.is_srgb() as u32]
+            && &self.full_snapshot[2..] == words
     }
 
     pub fn cell_size(&self) -> CellSize {
@@ -216,6 +304,8 @@ impl Renderer {
             cell,
             mode,
             screen: Default::default(),
+            images: crate::images::Images::new(queue),
+            letters: None,
             retained: None,
             valid: false,
             grid_stale: false,
@@ -251,6 +341,19 @@ impl Renderer {
             *motion = crate::motion::Motion::with_cell(self.cell);
             motion.theme = theme;
         }
+        let scroll = if term.graphics().is_empty() {
+            0
+        } else {
+            let (offset, skip) =
+                motion.viewport(term.grid().display_offset(), term.history_size(), now);
+            offset * self.cell.height() as i32 - skip as i32
+        };
+        self.images.capture(
+            term.graphics(),
+            scroll,
+            (term.screen_lines() as u32 * self.cell.height()) as i32,
+            self.cell,
+        );
         if self.mode == Mode::Full {
             if term.readline_repainting(now)
                 && self.full_snapshot.first().is_some_and(|header| {
@@ -274,7 +377,14 @@ impl Renderer {
             screen::prepare_full(&mut self.fonts, &self.full_snapshot, &mut self.cells);
         } else {
             self.screen.prepare(&mut self.fonts, &mut self.cells);
+            if self.screen.reset {
+                self.letters = None;
+            }
         }
+        self.scale_outlines();
+    }
+
+    fn scale_outlines(&mut self) {
         // Transform only newly outlined glyphs, before supersampling.
         if self.cell != CellSize::default() {
             let sx = self.cell.width() as f32 / crate::CELL_WIDTH as f32;
@@ -293,7 +403,15 @@ impl Renderer {
 
     /// Encode one frame. Submit this encoder before encoding the next frame.
     pub fn encode(&mut self, encoder: &mut CommandEncoder, target: &Texture) -> FrameStats {
-        self.encode_frame(encoder, target, Paint::Full)
+        let stats = self.encode_frame(encoder, target, Paint::Full);
+        let bounds = screen::Rect {
+            x: 0,
+            y: 0,
+            width: target.width(),
+            height: target.height(),
+        };
+        self.images.draw(&self.device, encoder, target, bounds);
+        stats
     }
 
     /// Draw a pane on an already initialized frame.
@@ -303,7 +421,9 @@ impl Renderer {
         target: &Texture,
         area: screen::Rect,
     ) -> FrameStats {
-        self.encode_frame(encoder, target, Paint::Pane(area))
+        let stats = self.encode_frame(encoder, target, Paint::Pane(area));
+        self.images.draw(&self.device, encoder, target, area);
+        stats
     }
 
     fn grow_atlas(&mut self, encoder: &mut CommandEncoder) {
@@ -595,10 +715,7 @@ impl Renderer {
         let header = [cols, rows, bg, self.format.is_srgb() as u32];
         // Line positions and decorations are draw parameters. Moving a tab
         // or repainting a pane need not rebuild or upload unchanged text.
-        if self.labels_resident
-            && self.full_snapshot[0] == header
-            && &self.full_snapshot[2..] == words
-        {
+        if self.labels_match(cols, rows, words, bg) {
             let (_, group) = self.grid.as_ref().unwrap();
             paint(encoder, target, &self.display, group, mode);
             return;
@@ -779,7 +896,7 @@ impl Scatter {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decoration {
     Fill(screen::Rect, u32),
     Tint(screen::Rect, u32),

@@ -549,3 +549,70 @@ fn enlarged_emoji_preserves_detail_beyond_32_rows() {
     let distinct: std::collections::HashSet<_> = rows.map(|row| &row[..8 * w as usize]).collect();
     assert!(distinct.len() > 32, "only {} distinct rows", distinct.len());
 }
+
+#[test]
+#[ignore = "requires Vulkan and fontconfig"]
+fn kitty_and_sixel_pixels_survive_incremental_redraw_and_erase() {
+    use Step::*;
+    let mut c = Compare::new();
+    // BGRA readback with the padded row pitch used by Compare.
+    let pixel = |c: &Compare, x: usize, y: usize| {
+        let pitch = (c.size.width * 4).next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT) as usize;
+        let i = y * pitch + 4 * x;
+        <[u8; 4]>::try_from(&c.pixels[i..i + 4]).unwrap()
+    };
+    c.step(Data("\x1b[?25l\x1b[48;2;0;0;0m\x1b[2J\x1b[H"));
+    let bg = pixel(&c, 4, 9);
+    assert_eq!(bg, [0, 0, 0, 255]);
+    let stats = c.step(Data(
+        "\x1b_Ga=T,i=4,f=24,s=2,v=1,c=2,r=1,C=1;/wAAAP8A\x1b\\",
+    ));
+    assert_eq!(stats.shaded_pixels, 0);
+    let red_green = pixel(&c, 14, 10);
+    c.step(Data(concat!(
+        "\x1b[3;1H\x1b_Ga=T,s=1,v=1,c=2,r=1,C=1;/wAAgA==\x1b\\",
+        "\x1b[4;1H\x1b_Ga=p,i=4,x=1,X=3,Y=2,c=2,C=1\x1b\\",
+        "\x1b[5;1H\x1b_Ga=T,f=100,c=1,r=1,C=1;",
+        "iVBORw0KGgoAAAANSUhEUgAAABQAAAAMCAIAAADtbgqsAAAAB3RJTUUH6wEBDAwd8yLVhQAAACVJ",
+        "REFUKM9j/M9APmB5ySA+QJpfMEgMRWcPUc0DFtqMDAzkJ1AAyBIMKTjYM5MAAAAASUVORK5CYII=\x1b\\"
+    )));
+    // Top-left 2 columns x 5 rows of Kitty 0.51.1 on X11 with 10x22 cells,
+    // black background and replies suppressed. Allow GPU interpolation rounding.
+    let reference: &[u8; 20 * 110 * 3] = include_bytes!("fixtures/kitty-0.51.1.rgb");
+    for (i, expected) in reference.as_chunks::<3>().0.iter().enumerate() {
+        let (x, y) = (i % 20, i / 20);
+        let [b, g, r, a] = pixel(&c, x, y);
+        assert_eq!(a, 255);
+        assert!(
+            [r, g, b]
+                .into_iter()
+                .zip(expected)
+                .all(|(v, &e)| v.abs_diff(e) <= 2),
+            "({x},{y}) RGB [{r},{g},{b}] vs {expected:?}"
+        );
+    }
+    assert_eq!(pixel(&c, 20, 4), bg);
+    c.step(Data(
+        "\x1b[2;2H\x1bP0;1q\"1;1;12;12#1;2;0;0;100!12~-#2;2;100;0;0!12~\x1b\\",
+    ));
+    assert_eq!(pixel(&c, 12, 24), [255, 0, 0, 255]);
+    assert_eq!(pixel(&c, 12, 30), [0, 0, 255, 255]);
+    c.step(NoCopy);
+    assert_eq!(pixel(&c, 14, 10), red_green);
+    c.step(Data("\x1b_Ga=d,d=I,i=4\x1b\\"));
+    assert_eq!(pixel(&c, 14, 9), bg);
+    assert_eq!(pixel(&c, 12, 30), [0, 0, 255, 255]);
+    c.step(Data("\x1b[2J"));
+    assert_eq!(pixel(&c, 12, 30), bg);
+    // Same placement and dimensions, different pixels. A recycled texture
+    // must be overwritten even if the vertex buffer has not changed.
+    for (data, expected) in [
+        ("/wAA/wAA/wAA/wAA", [0, 0, 255, 255]),
+        ("AAD/AAD/AAD/AAD/", [255, 0, 0, 255]),
+    ] {
+        c.step(Data(&format!(
+            "\x1b[H\x1b_Ga=T,i=9,p=1,f=24,s=2,v=2,c=1,r=1,C=1;{data}\x1b\\"
+        )));
+        assert_eq!(pixel(&c, 5, 11), expected);
+    }
+}

@@ -414,6 +414,11 @@ impl EventedReadWrite for Pty {
 }
 
 impl EventedPty for Pty {
+    #[cfg(target_os = "linux")]
+    fn input_handle(&self) -> Option<File> {
+        self.file.try_clone().ok()
+    }
+
     #[inline]
     fn next_child_event(&mut self) -> Option<ChildEvent> {
         // See if there has been a SIGCHLD.
