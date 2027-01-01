@@ -5,6 +5,7 @@ mod font;
 mod fontconfig;
 pub use font::prewarm_fonts;
 mod gpu;
+pub mod i18n;
 mod upload;
 pub use upload::UploadMode;
 pub mod motion;

@@ -52,14 +52,18 @@ impl Pipeline {
         assert!(!self.busy);
         self.jobs
             .send((cmd, display))
-            .expect("submission worker stopped");
+            .unwrap_or_else(|_| panic!("{}", crate::config::messages().stopped));
         self.busy = true;
     }
 
     /// Wait for the host submission, not GPU completion. Call before the next
     /// queue.write_buffer, or it could be flushed with the preceding frame.
     pub fn finish(&mut self) -> Option<SubmissionIndex> {
-        std::mem::take(&mut self.busy).then(|| self.done.recv().expect("submission worker stopped"))
+        std::mem::take(&mut self.busy).then(|| {
+            self.done
+                .recv()
+                .unwrap_or_else(|_| panic!("{}", crate::config::messages().stopped))
+        })
     }
 }
 

@@ -11,7 +11,7 @@ pub fn install(vars: &mut HashMap<String, String>) -> io::Result<tempfile::TempD
     // Keep the parent private too: a detached child may outlive our tempdir.
     let parent = env::var_os("XDG_RUNTIME_DIR")
         .or_else(|| env::var_os("HOME"))
-        .ok_or_else(|| io::Error::other("no runtime directory or home"))?;
+        .ok_or_else(|| io::Error::other(apus::config::messages().runtime))?;
     let dir = tempfile::Builder::new()
         .prefix(".apus-")
         .tempdir_in(parent)?;
@@ -24,7 +24,7 @@ pub fn install(vars: &mut HashMap<String, String>) -> io::Result<tempfile::TempD
     let utf8 = |p: PathBuf| {
         p.into_os_string()
             .into_string()
-            .map_err(|_| io::Error::other("non-UTF8 shell path"))
+            .map_err(|_| io::Error::other(apus::config::messages().path))
     };
     let path = utf8(root.to_owned())?;
     vars.insert("APUS_EXE".into(), utf8(env::current_exe()?)?);
@@ -68,7 +68,7 @@ pub fn print_span() -> io::Result<()> {
         .nth(2)
         .and_then(|s| s.parse().ok())
         .and_then(|pos| span(&text, pos))
-        .ok_or_else(|| io::Error::other("invalid cursor"))?;
+        .ok_or_else(|| io::Error::other(apus::config::messages().cursor))?;
     println!("{first} {end}");
     Ok(())
 }

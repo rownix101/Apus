@@ -883,3 +883,39 @@ fn repeated_sequences_keep_distinct_skin_tones_on_cache_collisions() {
     assert_eq!(ids[0], ids[4]);
     assert_ne!(ids[0], ids[2]);
 }
+
+#[test]
+fn fractional_scroll_tracks_damage_in_the_displayed_viewport() {
+    use std::time::Duration;
+    let mut term = Term::new(Default::default(), &TermSize::new(160, 60), VoidListener);
+    let mut parser: Processor = Default::default();
+    parser.advance(&mut term, &b"terminal output\r\n".repeat(90));
+    let mut motion = Motion::default();
+    let mut screen = Screen::default();
+    let now = Instant::now();
+    screen.capture(&mut term, &mut motion, now);
+    motion.scroll(&mut term, Scroll::Delta(3), now);
+    screen.capture(&mut term, &mut motion, now + Duration::from_millis(8));
+    assert_eq!(screen.view.offset, 1);
+    assert_eq!(term.grid().display_offset(), 3);
+    // This row is visible during the animation but clipped at its destination.
+    parser.advance(&mut term, b"\x1b[59;1HZ");
+    let tick = now + Duration::from_millis(16);
+    screen.capture(&mut term, &mut motion, tick);
+    assert_eq!(screen.view.offset, 1);
+    assert_eq!(screen.raw[((screen.head + 59) % 61) * 160][0], b'Z' as u32);
+    let start = Instant::now();
+    for _ in 0..1000 {
+        screen.capture(&mut term, &mut motion, tick);
+        std::hint::black_box(&screen);
+    }
+    eprintln!(
+        "1000 scroll captures {:?}, {} rows per tick",
+        start.elapsed(),
+        screen.bounds.len()
+    );
+    assert!(
+        screen.bounds.len() <= 2,
+        "unchanged integer viewport scanned all rows"
+    );
+}

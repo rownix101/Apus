@@ -3,8 +3,12 @@ use crate::{
     bar::Labels,
     layout::{Id, Pane},
 };
-use apus::{Mode, Pipeline, Renderer};
-use std::sync::{Arc, atomic::AtomicBool};
+use apus::{CellSize, Mode, Pipeline, Renderer};
+use std::{
+    cell::RefCell,
+    rc::{Rc, Weak},
+    sync::{Arc, Mutex, atomic::AtomicBool},
+};
 use std::{collections::HashMap, sync::atomic::Ordering};
 use wgpu::{CurrentSurfaceTexture, Device, Instance, Queue, Surface, SurfaceConfiguration};
 use winit::{dpi::PhysicalSize, window::Window};
@@ -14,9 +18,114 @@ fn surface_size(size: PhysicalSize<u32>, limit: u32) -> Option<PhysicalSize<u32>
         .then(|| PhysicalSize::new(size.width.min(limit), size.height.min(limit)))
 }
 
+fn sync_renderers(
+    renderers: &mut HashMap<Id, Renderer>,
+    panes: &[Pane],
+    cell: impl Fn(Id) -> CellSize,
+    mut create: impl FnMut(CellSize) -> Renderer,
+) {
+    // Keep unchanged panes in place. Only reuse resources from panes leaving
+    // this frame, so hidden tabs never accumulate a renderer per session.
+    let mut spare: Vec<_> = renderers
+        .extract_if(|id, r| !panes.iter().any(|p| p.id == *id) || r.cell_size() != cell(*id))
+        .map(|(_, r)| r)
+        .collect();
+    for pane in panes {
+        renderers.entry(pane.id).or_insert_with(|| {
+            let size = cell(pane.id);
+            if let Some(i) = spare.iter().position(|r| r.cell_size() == size) {
+                let mut renderer = spare.swap_remove(i);
+                renderer.reset_for_pane();
+                renderer
+            } else {
+                create(size)
+            }
+        });
+    }
+}
+
+// One submission stream per device. In particular a configure on a newly
+// detached window must not race a pending submit from its parent.
+struct Graphics {
+    instance: Instance,
+    adapter: wgpu::Adapter,
+    device: Device,
+    queue: Queue,
+    pipeline: RefCell<Option<Pipeline>>,
+    loss: Arc<DeviceLoss>,
+}
+
+#[derive(Default)]
+struct DeviceLoss {
+    lost: AtomicBool,
+    windows: Mutex<HashMap<winit::window::WindowId, std::sync::Weak<Window>>>,
+}
+
+thread_local! {
+    // The last closed window must release the device and submission worker.
+    static GRAPHICS: RefCell<Weak<Graphics>> = const { RefCell::new(Weak::new()) };
+}
+
+impl Graphics {
+    async fn create(
+        instance: Instance,
+        surface: &Surface<'_>,
+    ) -> Result<Rc<Self>, Box<dyn std::error::Error>> {
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                compatible_surface: Some(surface),
+                ..Default::default()
+            })
+            .await?;
+        eprintln!("Apus GPU: {:?}", adapter.get_info().name);
+        let (device, queue) = adapter.request_device(&Default::default()).await?;
+        let loss = Arc::new(DeviceLoss::default());
+        let signal = loss.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            if reason == wgpu::DeviceLostReason::Unknown {
+                eprintln!("Apus: {}: {message}", apus::config::messages().gpu_lost);
+                signal.lost.store(true, Ordering::Release);
+                for window in signal
+                    .windows
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter_map(std::sync::Weak::upgrade)
+                {
+                    window.request_redraw();
+                }
+            }
+        });
+        let pipeline = if std::env::var("APUS_PIPELINE").as_deref() != Ok("0") {
+            Pipeline::new(queue.clone())
+                .map_err(|e| eprintln!("Apus: {}: {e}", apus::config::messages().worker))
+                .ok()
+        } else {
+            None
+        };
+        let graphics = Rc::new(Self {
+            instance,
+            adapter,
+            device,
+            queue,
+            loss,
+            pipeline: RefCell::new(pipeline),
+        });
+        GRAPHICS.with_borrow_mut(|cache| *cache = Rc::downgrade(&graphics));
+        Ok(graphics)
+    }
+
+    fn finish(&self) {
+        if let Some(p) = self.pipeline.borrow_mut().as_mut() {
+            p.finish();
+        }
+    }
+}
+
 pub struct Gpu {
-    lost: Arc<AtomicBool>,
-    pipeline: Option<Pipeline>,
+    graphics: Rc<Graphics>,
+    id: winit::window::WindowId,
+    surface_lost: bool,
     force_pipeline: bool,
     surface: Surface<'static>,
     config: SurfaceConfiguration,
@@ -29,11 +138,16 @@ pub struct Gpu {
     stats: bool,
 }
 
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        self.graphics.finish();
+        self.graphics.loss.windows.lock().unwrap().remove(&self.id);
+    }
+}
+
 impl Gpu {
     pub fn reload_fonts(&mut self) {
-        if let Some(p) = &mut self.pipeline {
-            p.finish();
-        }
+        self.graphics.finish();
         self.invalidate_terminals();
         self.labels = Renderer::new(&self.device, &self.queue, self.config.format, Mode::Full);
     }
@@ -42,42 +156,58 @@ impl Gpu {
         self.renderers.clear();
     }
     pub fn lost(&self) -> bool {
-        self.lost.load(Ordering::Acquire)
+        self.surface_lost || self.graphics.loss.lost.load(Ordering::Acquire)
     }
 
     pub async fn new(window: Arc<Window>) -> Result<Self, Box<dyn std::error::Error>> {
-        let weak = Arc::downgrade(&window);
         let size = window.inner_size();
-        let instance = Instance::default();
-        let surface = instance.create_surface(window)?;
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            })
-            .await?;
-        eprintln!("Apus GPU: {:?}", adapter.get_info().name);
-        let (device, queue) = adapter.request_device(&Default::default()).await?;
-        let lost = Arc::new(AtomicBool::new(false));
-        let signal = lost.clone();
-        device.set_device_lost_callback(move |reason, message| {
-            if reason == wgpu::DeviceLostReason::Unknown {
-                eprintln!("Apus GPU lost: {message}");
-                signal.store(true, Ordering::Release);
-                if let Some(window) = weak.upgrade() {
-                    window.request_redraw();
-                }
-            }
-        });
+        let id = window.id();
+        let cached = GRAPHICS
+            .with_borrow(Weak::upgrade)
+            .filter(|g| !g.loss.lost.load(Ordering::Acquire));
+        let instance = cached
+            .as_ref()
+            .map(|g| g.instance.clone())
+            .unwrap_or_default();
+        let surface = instance.create_surface(window.clone())?;
+        let (graphics, caps) = if let Some(g) = cached
+            && let caps = surface.get_capabilities(&g.adapter)
+            && !caps.formats.is_empty()
+            && !caps.present_modes.is_empty()
+        {
+            (g, caps)
+        } else {
+            let g = Graphics::create(instance, &surface).await?;
+            let caps = surface.get_capabilities(&g.adapter);
+            (g, caps)
+        };
+        let device = graphics.device.clone();
+        let queue = graphics.queue.clone();
         let extent = surface_size(size, device.limits().max_texture_dimension_2d);
         let size = extent.unwrap_or(PhysicalSize::new(1, 1));
-        let mut config = surface
-            .get_default_config(&adapter, size.width, size.height)
-            .ok_or("No compatible surface format")?;
-        config.usage |= surface.get_capabilities(&adapter).usages & wgpu::TextureUsages::COPY_DST;
+        // Match get_default_config without querying Wayland capabilities twice.
+        let unsupported = || apus::config::messages().surface;
+        let config = SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | (caps.usages & wgpu::TextureUsages::COPY_DST),
+            format: *caps.formats.first().ok_or_else(unsupported)?,
+            width: size.width,
+            height: size.height,
+            desired_maximum_frame_latency: 2,
+            present_mode: *caps.present_modes.first().ok_or_else(unsupported)?,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+        };
         if extent.is_some() {
+            graphics.finish();
             surface.configure(&device, &config);
         }
+        graphics
+            .loss
+            .windows
+            .lock()
+            .unwrap()
+            .insert(id, Arc::downgrade(&window));
         let stats = std::env::var("APUS_STATS").as_deref() == Ok("1");
         let mode = match std::env::var("APUS_RENDERER").as_deref() {
             Ok("full") => Mode::Full,
@@ -89,16 +219,10 @@ impl Gpu {
         }
         let renderer = Renderer::new(&device, &queue, config.format, Mode::Full);
         let setting = std::env::var("APUS_PIPELINE");
-        let pipeline = if setting.as_deref() != Ok("0") {
-            Pipeline::new(queue.clone())
-                .map_err(|e| eprintln!("Apus: submission thread unavailable: {e}"))
-                .ok()
-        } else {
-            None
-        };
         Ok(Self {
-            lost,
-            pipeline,
+            graphics,
+            id,
+            surface_lost: false,
             force_pipeline: setting.as_deref() == Ok("1"),
             surface,
             config,
@@ -118,23 +242,26 @@ impl Gpu {
 
     pub fn resize(&mut self, size: PhysicalSize<u32>) -> Option<PhysicalSize<u32>> {
         let extent = surface_size(size, self.device.limits().max_texture_dimension_2d);
+        // Reconfiguring can wait for the submission thread and idle the GPU.
+        // A restore still needs configuration even if the extent is unchanged.
+        if !self.suspended && extent == Some(self.size()) {
+            return None;
+        }
         self.suspended = extent.is_none();
         let size = extent?;
-        if let Some(p) = &mut self.pipeline {
-            p.finish();
-        }
+        self.graphics.finish();
         self.config.width = size.width;
         self.config.height = size.height;
         self.surface.configure(&self.device, &self.config);
         Some(size)
     }
 
-    fn acquire(&self, window: &Window) -> Option<wgpu::SurfaceTexture> {
+    fn acquire(&mut self, window: &Window) -> Option<wgpu::SurfaceTexture> {
         use CurrentSurfaceTexture::*;
         match self.surface.get_current_texture() {
             Success(f) | Suboptimal(f) => Some(f),
             Lost => {
-                self.lost.store(true, Ordering::Release);
+                self.surface_lost = true;
                 window.request_redraw();
                 None
             }
@@ -163,7 +290,13 @@ impl Gpu {
         }
         // Overlap CPU-only work with the previous submission and presentation.
         // No terminal lock is held while waiting for the worker or swapchain.
-        let early = if self.pipeline.as_ref().is_some_and(Pipeline::pending) {
+        let early = if self
+            .graphics
+            .pipeline
+            .borrow()
+            .as_ref()
+            .is_some_and(Pipeline::pending)
+        {
             None
         } else {
             let Some(frame) = self.acquire(window) else {
@@ -173,16 +306,16 @@ impl Gpu {
         };
         let mut animate = false;
         let mut counts = Vec::new();
-        self.renderers.retain(|id, renderer| {
-            panes.iter().any(|p| p.id == *id) && renderer.cell_size() == sessions[id].size.2
-        });
+        sync_renderers(
+            &mut self.renderers,
+            panes,
+            |id| sessions[&id].size.2,
+            |cell| self.labels.for_pane(&self.queue, self.mode, cell),
+        );
         let now = std::time::Instant::now();
         for pane in panes {
             let s = sessions.get_mut(&pane.id).unwrap();
-            let renderer = self
-                .renderers
-                .entry(pane.id)
-                .or_insert_with(|| self.labels.for_pane(&self.queue, self.mode, s.size.2));
+            let renderer = self.renderers.get_mut(&pane.id).unwrap();
             let wakeups = s.wakeups.swap(0, Ordering::Relaxed);
             s.motion.set_theme(labels.theme);
             s.motion.hide_cursor = pane.id != labels.focus;
@@ -196,7 +329,7 @@ impl Gpu {
         let frame = if let Some(frame) = early {
             frame
         } else {
-            self.pipeline.as_mut().unwrap().finish();
+            self.graphics.finish();
             let Some(frame) = self.acquire(window) else {
                 // Capture consumed damage and allocated glyph IDs. Discard these
                 // snapshots so the next successful frame rebuilds every slot.
@@ -265,6 +398,8 @@ impl Gpu {
                 ],
             );
         }
+        self.labels
+            .decorate(&mut encoder, &frame.texture, &labels.foreground);
         if labels.overlay > 0 {
             self.labels.overlay_labels(
                 &mut encoder,
@@ -272,7 +407,7 @@ impl Gpu {
                 &labels.lines[..labels.overlay],
             );
         }
-        if threaded && let Some(p) = &mut self.pipeline {
+        if threaded && let Some(p) = self.graphics.pipeline.borrow_mut().as_mut() {
             p.submit(encoder.finish(), Some((window.clone(), frame)));
             return;
         }
@@ -292,3 +427,7 @@ fn surface_extent_handles_minimize_oversize_and_restore() {
         assert_eq!(size, PhysicalSize::new(w.min(8192), h.min(8192)));
     }
 }
+
+#[cfg(test)]
+#[path = "window_gpu_test.rs"]
+mod gpu_tests;

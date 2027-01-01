@@ -144,8 +144,8 @@ pub fn init() -> Option<State> {
             Some(state)
         }
         Err(e) => {
-            eprintln!("Apus: configuration watcher: {e}");
             config::init();
+            eprintln!("Apus: {}: {e}", apus::config::messages().watcher);
             None
         }
     }
@@ -157,11 +157,11 @@ impl State {
             .name("apus-config".into())
             .spawn(move || {
                 if let Err(e) = self.run(&events) {
-                    eprintln!("Apus: configuration watcher: {e}");
+                    eprintln!("Apus: {}: {e}", apus::config::messages().watcher);
                 }
             })
         {
-            eprintln!("Apus: configuration watcher: {e}");
+            eprintln!("Apus: {}: {e}", apus::config::messages().watcher);
         }
     }
 

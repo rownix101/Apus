@@ -1,5 +1,8 @@
 //! Shared TOML format for embedded and user themes.
-use crate::{CellSize, config::decode};
+use crate::{
+    CellSize,
+    config::{Issue, decode},
+};
 use serde::{Deserialize, Deserializer, de::Error};
 use std::sync::LazyLock;
 
@@ -33,7 +36,7 @@ pub static THEMES: LazyLock<Vec<Theme>> = LazyLock::new(|| {
         .map(|&(name, text)| {
             // Require complete palettes. Looking up a default here would re-enter THEMES.
             Theme::parse(name.into(), text, &[])
-                .unwrap_or_else(|e| panic!("themes/{name}.toml: {e}"))
+                .unwrap_or_else(|e| panic!("themes/{name}.toml: {e:?}"))
         })
         .collect()
 });
@@ -71,7 +74,7 @@ impl<'de> Deserialize<'de> for Color {
             .filter(|hex| hex.len() == 6 && hex.bytes().all(|c| c.is_ascii_hexdigit()))
             .and_then(|hex| u32::from_str_radix(hex, 16).ok())
             .map(Color)
-            .ok_or_else(|| D::Error::custom("expected #RRGGBB"))
+            .ok_or_else(|| D::Error::custom("#RRGGBB"))
     }
 }
 
@@ -88,34 +91,34 @@ impl Default for Theme {
 }
 
 impl Theme {
-    pub(crate) fn parse(name: String, text: &str, bases: &[Theme]) -> Result<Self, String> {
+    pub(crate) fn parse(name: String, text: &str, bases: &[Theme]) -> Result<Self, Issue> {
         let file: ThemeFile = decode(text)?;
         let base = match file.base.as_deref() {
             Some(name) => Some(
                 bases
                     .iter()
                     .find(|t| t.name.eq_ignore_ascii_case(name))
-                    .ok_or_else(|| format!("unknown base theme {name}"))?,
+                    .ok_or_else(|| Issue::Base(name.into()))?,
             ),
             None => bases.first(),
         };
         let font = file.font.as_deref().unwrap_or("monospace").trim();
         if font.is_empty() || font.chars().any(char::is_control) {
-            return Err("font must be a non-empty family name".into());
+            return Err(Issue::Family);
         }
         let width = file.cell_width.unwrap_or(crate::CELL_WIDTH);
         if !(6..=24).contains(&width) {
-            return Err("cell_width must be between 6 and 24".into());
+            return Err(Issue::Width);
         }
         if file.motion.cursor_max_ms < file.motion.cursor_ms {
-            return Err("motion.cursor_max_ms must be at least motion.cursor_ms".into());
+            return Err(Issue::Duration);
         }
         let colors = file.colors;
         let color = |key: &str, value: Option<Color>, inherited: fn(&Theme) -> u32| {
             value
                 .map(|v| v.0)
                 .or_else(|| base.map(inherited))
-                .ok_or_else(|| format!("missing colors.{key}"))
+                .ok_or_else(|| Issue::Missing(key.into()))
         };
         Ok(Self {
             name,
@@ -132,7 +135,7 @@ impl Theme {
                 .ansi
                 .map(|a| a.map(|c| c.0))
                 .or_else(|| base.map(|t| t.ansi))
-                .ok_or("missing colors.ansi")?,
+                .ok_or_else(|| Issue::Missing("ansi".into()))?,
         })
     }
 

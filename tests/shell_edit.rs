@@ -44,6 +44,7 @@ fn check_shells(cols: usize) {
         ("XDG_CONFIG_HOME", home.path().to_str().unwrap()),
         ("APUS_EXE", env!("CARGO_BIN_EXE_apus")),
         ("APUS_SOCKET", ""),
+        ("LC_ALL", "C.UTF-8"),
         ("TERM", "xterm-256color"),
         ("PS1", "> "),
         ("fish_history", ""),

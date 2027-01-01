@@ -58,3 +58,18 @@ Single-line full-viewport growth uses a spare slot directly when available.
 A fresh row already matches the default reset discriminant. Reused rows
 and changed backgrounds still go through Row::reset. The last growth
 uses the general path to trim spare slots after viewport changes.
+
+On Linux, src/event_loop.rs switches the master to edge-triggered polling
+during hangup and drains final output. src/tty/unix.rs unregisters the
+SIGCHLD handler on launch failure and shares one reaper for children that
+outlive their panes.
+
+src/term/mod.rs bounds character deletion by the remaining row width and
+clears all preceding rows for ED 1. Origin mode uses margin-relative
+cursor coordinates for movement and reports. Keyboard protocol flags
+follow the active stack entry. Terminal reset clears the window title,
+and consecutive identical titles skip window notifications.
+
+Term::damage_at clips partial damage to the displayed scroll offset.
+The renderer uses this while the animated viewport is still moving toward
+the grid's target offset. Term::damage keeps its original behavior.

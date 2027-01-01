@@ -173,6 +173,27 @@ fn cursor_and_page_pixels() {
                         source_x: 0,
                     },
                     Decoration::Tint(Rect { x: 20, ..bounds }, 0xff0000),
+                    Decoration::Superellipse(
+                        Rect {
+                            x: 30,
+                            y: 22,
+                            ..bounds
+                        },
+                        0xee0000,
+                        8,
+                    ),
+                    Decoration::Panel {
+                        bounds: Rect { y: 22, ..bounds },
+                        source_y: 0,
+                    },
+                    Decoration::Wave(
+                        Rect {
+                            y: 27,
+                            height: 4,
+                            ..bounds
+                        },
+                        0xff0000,
+                    ),
                     Decoration::Fill(
                         Rect {
                             y: 20,
@@ -189,6 +210,13 @@ fn cursor_and_page_pixels() {
                 [50, 60, 10, 20]
             );
             assert_eq!(moved(10, 20), 0xab);
+            assert_eq!(moved(10, 22), 20);
+            assert_eq!(moved(30, 22), 0);
+            assert_eq!(moved(40, 32), 0xee);
+            assert!((1..0xee).contains(&moved(33, 22)));
+            assert_eq!(moved(38, 22), moved(41, 22));
+            assert!(moved(1, 30) > moved(1, 27));
+            assert!(moved(5, 27) > moved(5, 30));
             // Translucent overlay blends with each underlying cell.
             assert!(moved(20, 0).abs_diff(66) <= 1);
             assert!(moved(30, 0).abs_diff(74) <= 1);

@@ -1,4 +1,5 @@
 //! Reloadable settings shared by all windows and font caches.
+use crate::i18n::Messages;
 use crate::theme::{THEMES, Theme};
 use serde::Deserialize;
 use std::{
@@ -13,11 +14,15 @@ static CONFIG: LazyLock<RwLock<Arc<Config>>> =
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
+    pub language: Language,
+    pub diagnostic_language: Language,
     pub errors: Vec<String>,
     pub show_tabs: bool,
     pub themes: Vec<Theme>,
     startup: Option<String>,
 }
+
+pub use crate::i18n::Language;
 
 static ACTIVE: LazyLock<RwLock<Arc<Theme>>> = LazyLock::new(Default::default);
 
@@ -37,6 +42,10 @@ pub fn install(config: Arc<Config>) {
     *CONFIG.write().unwrap() = config;
 }
 
+pub fn messages() -> &'static Messages {
+    get().language.messages()
+}
+
 pub fn directory() -> io::Result<PathBuf> {
     let root = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -47,7 +56,7 @@ pub fn directory() -> io::Result<PathBuf> {
                 .filter(|p| p.is_absolute())
                 .map(|p| p.join(".config"))
         })
-        .ok_or_else(|| io::Error::other("No config directory"))?;
+        .ok_or_else(|| io::Error::other(messages().no_config))?;
     Ok(root.join("apus"))
 }
 
@@ -63,27 +72,124 @@ pub fn init() {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
+    language: Option<String>,
     theme: Option<String>,
     show_tabs: Option<bool>,
 }
 
-pub(crate) fn decode<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
+// Keep diagnostics untranslated in the file cache. A language change can then
+// refresh the error banner without rereading any unchanged theme files.
+#[derive(Clone, Debug)]
+pub(crate) enum Issue {
+    Toml {
+        line: usize,
+        column: usize,
+        message: String,
+        field: String,
+    },
+    Language(String),
+    Base(String),
+    Family,
+    Width,
+    Duration,
+    Missing(String),
+    Font(String, String),
+    FontInit,
+    Pattern(String),
+    Substitute,
+    NoMatch(String),
+    FontFormat,
+    Io(io::ErrorKind, Option<i32>),
+}
+
+impl Issue {
+    fn render(&self, m: &Messages, main: bool) -> String {
+        match self {
+            Self::Toml {
+                line,
+                column,
+                message,
+                field,
+            } => {
+                let mut reason = if message == "#RRGGBB" {
+                    m.color
+                } else if message.starts_with("unknown field") {
+                    m.field
+                } else if message.starts_with("duplicate") {
+                    m.duplicate
+                } else if message.starts_with("invalid type")
+                    || message.starts_with("invalid length")
+                    || message.starts_with("invalid value")
+                {
+                    m.value
+                } else {
+                    m.syntax
+                }
+                .to_string();
+                if !field.is_empty() {
+                    reason.push_str(&format!(" ({field})"));
+                }
+                if main && message.starts_with("unknown field") {
+                    reason.push_str(&format!(" — {}", m.appearance));
+                }
+                format!("{} {line}, {} {column}: {reason}", m.line, m.column)
+            }
+            Self::Language(tag) => format!(
+                "{}: '{tag}' (auto, en, zh-CN, zh-TW, ja, ko, es, fr, de, pt-BR, ru)",
+                m.bad_language
+            ),
+            Self::Base(name) => format!("{}: {name}", m.base_missing),
+            Self::Family => m.family.into(),
+            Self::Width => m.width.into(),
+            Self::Duration => m.duration.into(),
+            Self::Missing(key) => format!("{}: colors.{key}", m.missing),
+            Self::Font(font, matched) => {
+                format!("{}: {font} (Fontconfig → {matched})", m.unavailable)
+            }
+            Self::FontInit => m.fc_init.into(),
+            Self::Pattern(pattern) => format!("{}: {pattern}", m.pattern),
+            Self::Substitute => m.substitute.into(),
+            Self::NoMatch(pattern) => format!("{}: {pattern}", m.no_match),
+            Self::FontFormat => m.fc_format.into(),
+            Self::Io(kind, code) => m.io_error(*kind, *code),
+        }
+    }
+}
+
+impl From<io::Error> for Issue {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e.kind(), e.raw_os_error())
+    }
+}
+
+pub(crate) fn decode<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, Issue> {
     toml::from_str(text).map_err(|e| {
-        let line = e
-            .span()
-            .map(|r| {
-                text.as_bytes()[..r.start]
-                    .iter()
-                    .filter(|&&b| b == b'\n')
-                    .count()
-                    + 1
-            })
-            .unwrap_or(1);
-        format!("line {line}: {}", e.message())
+        let offset = e.span().map_or(0, |r| r.start);
+        let prefix = &text[..text.floor_char_boundary(offset.min(text.len()))];
+        let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+        let column = prefix
+            .rsplit('\n')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .count()
+            + 1;
+        let field = text
+            .lines()
+            .nth(line - 1)
+            .and_then(|s| s.split_once('='))
+            .map(|(key, _)| key.trim().to_owned())
+            .unwrap_or_default();
+        Issue::Toml {
+            line,
+            column,
+            message: e.message().to_owned(),
+            field,
+        }
     })
 }
 
-fn validate_font(font: &str) -> Result<(), String> {
+fn validate_font(font: &str) -> Result<(), Issue> {
     let matched = crate::fontconfig::query(font, c"%{family}")?;
     if matched
         .split(',')
@@ -91,18 +197,16 @@ fn validate_font(font: &str) -> Result<(), String> {
     {
         Ok(())
     } else {
-        Err(format!(
-            "font '{font}' unavailable (Fontconfig matched '{matched}')"
-        ))
+        Err(Issue::Font(font.into(), matched))
     }
 }
 
 fn read_theme(
     path: &Path,
     name: String,
-    fonts: &mut HashMap<String, Result<(), String>>,
-) -> Result<Theme, String> {
-    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    fonts: &mut HashMap<String, Result<(), Issue>>,
+) -> Result<Theme, Issue> {
+    let text = fs::read_to_string(path)?;
     let theme = Theme::parse(name, &text, &THEMES)?;
     if theme.font != "monospace" {
         fonts
@@ -117,8 +221,9 @@ fn read_theme(
 /// save neither retries a broken file nor loses its last-good fallback.
 #[derive(Default)]
 pub struct Loader {
-    main: Option<Result<Config, String>>,
-    files: BTreeMap<PathBuf, Option<Result<Theme, String>>>,
+    main: Option<Result<Config, Issue>>,
+    diagnostic_language: Option<Language>,
+    files: BTreeMap<PathBuf, Option<Result<Theme, Issue>>>,
     indexed: bool,
 }
 
@@ -142,30 +247,72 @@ impl Loader {
 
     fn read(&mut self, dir: &Path, previous: &Config) -> Result<Config, String> {
         let path = dir.join("config.toml");
+        let prior = previous.language.messages();
         if self.main.is_none() {
             let text = match fs::read_to_string(&path) {
                 Ok(text) => text,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-                Err(e) => return Err(format!("{}: {e}", path.display())),
+                Err(e) => {
+                    return Err(format!(
+                        "{}: {}",
+                        path.display(),
+                        Issue::from(e).render(prior, true)
+                    ));
+                }
             };
-            self.main = Some(Config::parse(&text));
+            let parsed = Config::parse(&text);
+            // A valid language can still be used for diagnostics if another
+            // setting is invalid. Keep the last good UI configuration intact.
+            self.diagnostic_language = match &parsed {
+                Err(Issue::Toml { line, .. }) => {
+                    // A syntax error may leave only the preceding lines readable.
+                    let table = toml::from_str::<toml::Table>(&text).or_else(|_| {
+                        let end = text
+                            .match_indices('\n')
+                            .nth(line.saturating_sub(2))
+                            .map_or(0, |(offset, _)| offset);
+                        toml::from_str(&text[..end])
+                    });
+                    table
+                        .ok()
+                        .and_then(|t| Language::parse(t.get("language")?.as_str()?).ok())
+                }
+                _ => None,
+            };
+            self.main = Some(parsed);
         }
         let mut config = self.main.as_ref().unwrap().clone().unwrap_or_else(|e| {
-            let mut old = previous.with_error(format!("{}: {e}", path.display()));
+            let language = self.diagnostic_language.unwrap_or(previous.language);
+            let mut old = previous.with_error(format!(
+                "{}: {}",
+                path.display(),
+                e.render(language.messages(), true)
+            ));
+
+            old.diagnostic_language = language;
             old.themes.truncate(THEMES.len());
             old
         });
+        let m = config.diagnostic_language.messages();
         if !self.indexed {
             let folder = dir.join("themes");
             self.files.clear();
             match fs::read_dir(&folder) {
                 Ok(entries) => {
                     for entry in entries {
-                        self.invalidate_theme(entry.map_err(|e| e.to_string())?.path());
+                        self.invalidate_theme(
+                            entry.map_err(|e| Issue::from(e).render(m, false))?.path(),
+                        );
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => return Err(format!("{}: {e}", folder.display())),
+                Err(e) => {
+                    return Err(format!(
+                        "{}: {}",
+                        folder.display(),
+                        Issue::from(e).render(m, false)
+                    ));
+                }
             }
             self.indexed = true;
         }
@@ -187,10 +334,9 @@ impl Loader {
                 || name == "list"
                 || config.find(&name).is_some()
             {
-                config.errors.push(format!(
-                    "{}: invalid or reserved theme name",
-                    file.display()
-                ));
+                config
+                    .errors
+                    .push(format!("{}: {}", file.display(), m.reserved));
                 continue;
             }
             match cached.get_or_insert_with(|| read_theme(file, name.clone(), &mut fonts)) {
@@ -200,7 +346,9 @@ impl Loader {
                         .startup
                         .as_deref()
                         .is_some_and(|selected| selected.eq_ignore_ascii_case(&name));
-                    config.errors.push(format!("{}: {e}", file.display()));
+                    config
+                        .errors
+                        .push(format!("{}: {}", file.display(), e.render(m, false)));
                     if let Some(t) = previous.find(&name) {
                         config.themes.push(t.clone());
                     }
@@ -213,7 +361,7 @@ impl Loader {
         {
             config
                 .errors
-                .push(format!("{}: unknown theme {name}", path.display()));
+                .push(format!("{}: {}: {name}", path.display(), m.unknown));
         }
         Ok(config)
     }
@@ -267,17 +415,15 @@ impl Config {
         self.initial_theme_with(saved).clone()
     }
 
-    fn parse(text: &str) -> Result<Self, String> {
-        let s: Settings = decode(text).map_err(|e| {
-            if e.contains("unknown field") {
-                format!("{e} (appearance belongs in themes/<name>.toml)")
-            } else {
-                e
-            }
-        })?;
+    fn parse(text: &str) -> Result<Self, Issue> {
+        let s: Settings = decode(text)?;
+        let language =
+            Language::parse(s.language.as_deref().unwrap_or("auto")).map_err(Issue::Language)?;
         Ok(Self {
             errors: vec![],
             themes: THEMES.to_vec(),
+            language,
+            diagnostic_language: language,
             show_tabs: s.show_tabs.unwrap_or(true),
             startup: s.theme,
         })
@@ -341,7 +487,7 @@ mod tests {
             invalid
                 .errors
                 .iter()
-                .any(|e| e.contains("dusk.toml: line 2"))
+                .any(|e| e.contains(&format!("dusk.toml: {} 2", a.language.messages().line)))
         );
         assert!(invalid.errors.iter().any(|e| e.contains("config.toml")));
         fs::write(&dusk, "[colors]\nbackground='#112233'").unwrap();
@@ -410,6 +556,23 @@ mod tests {
                 .name,
             "b"
         );
+    }
+
+    #[test]
+    fn language_setting() {
+        for (value, language) in [
+            ("zh_CN", Language::Chinese),
+            ("zh-CN", Language::Chinese),
+            ("en", Language::English),
+        ] {
+            assert_eq!(
+                Config::parse(&format!("language='{value}'"))
+                    .unwrap()
+                    .language,
+                language
+            );
+        }
+        assert!(Config::parse("language='xx'").is_err());
     }
 
     #[test]

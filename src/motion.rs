@@ -122,6 +122,15 @@ impl Motion {
         self.cell.height() as f32
     }
 
+    /// Hidden panes have no animation ticks to expire their page snapshots.
+    /// Keep the terminal's scroll position, including fractional trackpad input.
+    pub fn on_hidden(&mut self) {
+        self.page = None;
+        self.cursor = None;
+        self.scroll = None;
+        self.active = false;
+    }
+
     // Navigation snapshots store resolved colours, so discard stale fades.
     pub fn set_theme(&mut self, theme: &crate::theme::Theme) {
         if self.theme != *theme {
@@ -544,6 +553,25 @@ mod tests {
         let end = start + Duration::from_millis(190);
         assert_eq!(snapshot(&term, &mut m, end)[2][0], b'D' as u32);
         assert!(!m.active);
+    }
+
+    #[test]
+    fn hidden_tab_does_not_replay_a_previous_page_on_return() {
+        let mut term = history();
+        let mut m = Motion::default();
+        let start = Instant::now();
+        m.navigate(&mut term, start);
+        // A pending page normally expires during rendering. A background
+        // tab does not render and may receive new output before we return.
+        assert!(m.pending_page().is_some());
+        m.on_hidden();
+        assert!(m.page.is_none());
+        let mut parser: Processor = Default::default();
+        parser.advance(&mut term, b"\x1b[HZ");
+        let frame = snapshot(&term, &mut m, start + Duration::from_millis(100));
+        assert_eq!(frame[1][3], 0, "stale fade on return");
+        assert_eq!(frame[2][0], b'Z' as u32);
+        assert!(m.page.is_none());
     }
 
     #[test]

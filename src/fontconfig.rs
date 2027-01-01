@@ -1,42 +1,43 @@
 //! Run the same pattern substitution and formatting as fc-match in process.
+use crate::config::Issue;
 use fontconfig_sys as fc;
 use std::{
     ffi::{CStr, CString},
     ptr,
 };
 
-pub(crate) fn query(pattern: &str, format: &CStr) -> Result<String, String> {
+pub(crate) fn query(pattern: &str, format: &CStr) -> Result<String, Issue> {
     let lib = fc::statics::LIB_RESULT
         .as_ref()
-        .map_err(|e| e.to_string())?;
-    let name = CString::new(pattern).map_err(|e| e.to_string())?;
+        .map_err(|_| Issue::FontInit)?;
+    let name = CString::new(pattern).map_err(|_| Issue::Pattern(pattern.into()))?;
     let config = ptr::null_mut(); // Use Fontconfig's shared current configuration.
     // SAFETY: both strings are NUL-terminated and live through the calls.
     // Each query owns its patterns. Release both and copy the formatted
     // string before freeing it with Fontconfig's allocator.
     unsafe {
         if (lib.FcInit)() == 0 {
-            return Err("Fontconfig initialization failed".into());
+            return Err(Issue::FontInit);
         }
         let request = (lib.FcNameParse)(name.as_ptr().cast());
         if request.is_null() {
-            return Err(format!("invalid font pattern {pattern}"));
+            return Err(Issue::Pattern(pattern.into()));
         }
         if (lib.FcConfigSubstitute)(config, request, fc::FcMatchPattern) == 0 {
             (lib.FcPatternDestroy)(request);
-            return Err("Fontconfig substitution failed".into());
+            return Err(Issue::Substitute);
         }
         (lib.FcDefaultSubstitute)(request);
         let mut result = fc::FcResultMatch;
         let matched = (lib.FcFontMatch)(config, request, &mut result);
         (lib.FcPatternDestroy)(request);
         if matched.is_null() {
-            return Err(format!("no font matched {pattern}"));
+            return Err(Issue::NoMatch(pattern.into()));
         }
         let value = (lib.FcPatternFormat)(matched, format.as_ptr().cast());
         (lib.FcPatternDestroy)(matched);
         if value.is_null() {
-            return Err("Fontconfig formatting failed".into());
+            return Err(Issue::FontFormat);
         }
         let text = CStr::from_ptr(value.cast()).to_string_lossy().into_owned();
         (lib.FcStrFree)(value);

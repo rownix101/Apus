@@ -10,17 +10,25 @@ struct VertexOutput {
     @builtin(position) position: vec4f,
     @location(0) @interpolate(flat) origin: vec2i,
     @location(1) @interpolate(flat) fill: u32,
+    @location(2) centered: vec2f,
 }
 
 @vertex
 fn vertex(@builtin(vertex_index) i: u32, @builtin(instance_index) offset: u32) -> VertexOutput {
     let triangle = array<vec2f, 3>(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
     var origin = vec2i(i32(offset & 65535u), i32(offset >> 16u));
-    if i >= 6u {
+    let v = triangle[i % 3u];
+    if i >= 12u {
+        let dimensions = (i - 12u) / 3u;
+        let extent = vec2i(i32(dimensions & 4095u), i32(dimensions >> 12u));
+        return VertexOutput(vec4f(v, 0, 1), extent, offset | 0x80000000u, v * vec2f(extent) * .5);
+    } else if i >= 9u {
+        origin = vec2i(i32(offset >> 17u), i32(offset & 131071u) - 65536);
+    } else if i >= 6u {
         origin = vec2i(i32(offset) - 65536, 0);
     }
     let fill = select(0u, offset | 0x1000000u, i >= 3u && i < 6u);
-    return VertexOutput(vec4f(triangle[i % 3u], 0, 1), origin, fill);
+    return VertexOutput(vec4f(v, 0, 1), origin, fill, vec2f(0.));
 }
 
 fn rgb(n: u32) -> vec3f {
@@ -104,5 +112,21 @@ fn fragment(input: VertexOutput) -> @location(0) vec4f {
     if (cells[1].y & 1u) != 0u {
         color = select(pow((color + .055) / 1.055, vec3f(2.4)), color / 12.92, color <= vec3f(.04045));
     }
-    return vec4f(color, select(1., .16, (input.fill & 0x2000000u) != 0u));
+    var alpha = select(1., .16, (input.fill & 0x2000000u) != 0u);
+    if (input.fill & 0x80000000u) != 0u {
+        // Restrict |x|³ + |y|³ = r³ to each corner. On straight edges
+        // one component is zero, keeping the tangent and curvature continuous.
+        let half_size = .5 * vec2f(input.origin);
+        let r = min(f32((input.fill >> 24u) & 31u), min(half_size.x, half_size.y));
+        let q = max(abs(input.centered) - (half_size - r), vec2f(0.));
+        let squared = q * q;
+        // Normalize by the gradient for a one-pixel antialiased contour.
+        let distance = (dot(q, squared) - r*r*r) / max(3. * length(squared), 1e-6);
+        alpha = clamp(.5 - distance, 0., 1.);
+    } else if (input.fill & 0x4000000u) != 0u {
+        let y = f32((u32(input.position.y) - (input.fill >> 27u)) & 3u);
+        let center = 1.5 + 1.1 * sin(input.position.x * 0.785398);
+        alpha = clamp(1.25 - abs(y - center), 0., 1.);
+    }
+    return vec4f(color, alpha);
 }

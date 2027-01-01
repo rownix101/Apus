@@ -49,12 +49,13 @@ pub struct TabMotion {
     // Last painted order, back to front, for clicks during settling.
     painted: Vec<(usize, u32)>,
     width: u32,
+    start: usize,
 }
 
 impl TabMotion {
     pub fn hit(&self, bar: &Bar, x: u32) -> Option<(usize, u32)> {
         let width = bar.width * W;
-        if self.width == width && !self.painted.is_empty() {
+        if self.start == bar.start && self.width == width && !self.painted.is_empty() {
             return self.painted.iter().rev().find_map(|&(i, left)| {
                 (i >= bar.start && i < bar.start + bar.count && (left..left + width).contains(&x))
                     .then_some((i, x.wrapping_sub(left)))
@@ -76,7 +77,9 @@ impl TabMotion {
         let seconds = motion.seconds(motion.tab_ms);
         let end = bar.start + bar.count;
         let last = bar.plus() * W - width;
-        if self.width != width {
+        if self.width != width || self.start != bar.start {
+            self.start = bar.start;
+            self.indicator = None;
             self.positions.clear();
             self.width = width;
         }
@@ -148,6 +151,10 @@ impl TabMotion {
                 });
             }
         }
+        if !(bar.start..end).contains(&tabs.active) {
+            self.indicator = None;
+            return moving;
+        }
         let line = self
             .indicator
             .get_or_insert_with(|| Slide::at(active_x, now));
@@ -178,9 +185,49 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn scrolling_moves_hit_targets_without_switching_tabs() {
+        let mut tabs = Tabs {
+            list: (1..=10).map(Tab::single).collect(),
+            ..Default::default()
+        };
+        let width = 400;
+        let mut motion = TabMotion::default();
+        let draw = |motion: &mut TabMotion, tabs: &Tabs| {
+            let mut labels = Labels::build(
+                tabs,
+                width,
+                &tabs.panes(width, 300),
+                Some(Place::Split(1, crate::layout::Side::Top)),
+                Default::default(),
+                None,
+                |_| "shell".into(),
+            );
+            motion.draw(
+                tabs,
+                &Bar::new(tabs, width),
+                None,
+                &mut labels,
+                Instant::now(),
+            );
+        };
+        draw(&mut motion, &tabs);
+        let bar = Bar::new(&tabs, width);
+        tabs.bar_start = Some(bar.scroll(10, -1));
+        let bar = Bar::new(&tabs, width);
+        assert_eq!(motion.hit(&bar, 0), Some((1, 0)));
+        draw(&mut motion, &tabs);
+        assert!(motion.indicator.is_none());
+        assert_eq!(bar.close_hit(bar.width * W - 1), Some(1));
+        assert_eq!(bar.scroll(10, -100), 10 - bar.count);
+        assert_eq!(bar.scroll(10, 100), 0);
+        assert_eq!(tabs.active, 0);
+    }
+
+    #[test]
     fn drag_reorder_and_cancel_keep_visual_hit_targets() {
         let mut tabs = Tabs {
             hide_bar: false,
+            bar_start: None,
             list: (1..=3).map(Tab::single).collect(),
             active: 0,
         };

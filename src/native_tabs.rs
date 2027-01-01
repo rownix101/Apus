@@ -58,7 +58,7 @@ impl App {
         let mut frame = match Frame::create(el, pos, src.size, false) {
             Ok(f) => f,
             Err(err) => {
-                eprintln!("Apus: cannot detach tab: {err}");
+                eprintln!("Apus: {}: {err}", apus::config::messages().detach);
                 return;
             }
         };

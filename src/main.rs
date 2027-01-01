@@ -1,4 +1,5 @@
 mod bar;
+mod closing;
 mod command;
 mod control;
 mod native_tabs;
@@ -9,6 +10,7 @@ use apus::{config, theme::Theme};
 use command::Command;
 mod keyboard;
 mod layout;
+mod links;
 mod pointer;
 mod shell;
 mod window;
@@ -122,6 +124,7 @@ fn send_input(tx: &EventLoopSender, text: String) {
 }
 
 struct Session {
+    leader: closing::Leader,
     replies: Arc<Replies>,
     _hooks: Option<tempfile::TempDir>,
     window: Arc<Window>,
@@ -263,6 +266,7 @@ impl Session {
             .flatten();
         let program = args.next();
         let args: Vec<_> = args.collect();
+        let shell_prompt = closing::Leader::interactive(program.as_deref(), &args);
         let shell = program.clone().or_else(|| std::env::var("SHELL").ok());
         let fish = shell
             .as_deref()
@@ -298,7 +302,7 @@ impl Session {
             .insert("APUS_SOCKET".into(), socket.to_string_lossy().into_owned());
         let hooks = if interactive_shell {
             shell::install(&mut options.env)
-                .map_err(|err| eprintln!("Apus: shell integration: {err}"))
+                .map_err(|err| eprintln!("Apus: {}: {err}", config::messages().integration))
                 .ok()
         } else {
             None
@@ -317,6 +321,7 @@ impl Session {
         if interactive_shell {
             term.lock().track_shell(pty.file().try_clone()?);
         }
+        let pty_pid = pty.child().id();
         let io = alacritty_terminal::event_loop::EventLoop::new(
             term.clone(),
             proxy.clone(),
@@ -333,6 +338,7 @@ impl Session {
         io.spawn();
         window.request_redraw();
         Ok(Self {
+            leader: closing::Leader::new(pty_pid, shell_prompt),
             _hooks: hooks,
             window,
             term,
@@ -366,6 +372,13 @@ impl Drop for Session {
 struct Frame {
     cell: CellSize,
     zoom_delta: f64,
+    bar_delta: f64,
+    dividers: Vec<Divider>,
+    resizing: Option<Divider>,
+    link_pressed: Option<(Point, links::Link)>,
+    waves: Vec<apus::Rect>,
+    inside: bool,
+    dialog: Option<closing::Dialog>,
     command: Option<Command>,
     error_dismissed: bool,
     window: Arc<Window>,
@@ -395,7 +408,7 @@ impl Frame {
         decorated: bool,
     ) -> Result<Self, winit::error::OsError> {
         let icon = Icon::from_rgba(include_bytes!("../icons/apus-64.rgba").to_vec(), 64, 64)
-            .expect("invalid embedded Apus icon");
+            .unwrap_or_else(|e| fatal(config::messages().icon, e));
         let mut attrs = Window::default_attributes()
             .with_decorations(decorated)
             .with_override_redirect(!decorated)
@@ -411,11 +424,19 @@ impl Frame {
         // Attach a dragged toplevel before its first presentation. Defer
         // Vulkan setup to draw() so it doesn't stall the compositor grab.
         let gpu = decorated.then(|| {
-            pollster::block_on(window::Gpu::new(window.clone())).expect("Vulkan device required")
+            pollster::block_on(window::Gpu::new(window.clone()))
+                .unwrap_or_else(|e| fatal(config::messages().vulkan, e))
         });
         Ok(Self {
             cell: config::active().cell,
             zoom_delta: 0.,
+            bar_delta: 0.,
+            dividers: Vec::new(),
+            resizing: None,
+            link_pressed: None,
+            waves: vec![],
+            inside: false,
+            dialog: None,
             command: None,
             error_dismissed: false,
             size: gpu
@@ -451,7 +472,7 @@ impl Frame {
     fn pane(&self, p: Point) -> Option<Pane> {
         self.panes.iter().copied().find(|pane| {
             let r = pane.body;
-            let top = if self.tabs.current().split() {
+            let top = if self.tabs.current().headers() {
                 r.y - CELL_HEIGHT
             } else {
                 r.y
@@ -461,6 +482,78 @@ impl Frame {
                 && p.y >= top as f64
                 && p.y < (r.y + r.height) as f64
         })
+    }
+    fn divider(&self) -> Option<Divider> {
+        self.dividers
+            .iter()
+            .copied()
+            .find(|d| d.hit(self.cursor.x, self.cursor.y))
+    }
+    fn link(&self, sessions: &mut HashMap<Id, Session>) -> Option<(links::Link, Vec<apus::Rect>)> {
+        if !self.inside
+            || self.mods.shift_key()
+            || self.command.is_some()
+            || self.dialog.is_some()
+            || self.resizing.is_some()
+            || (!self.error_dismissed
+                && self.cursor.y < (bar::ERROR_ROWS * CELL_HEIGHT) as f64
+                && !config::get().errors.is_empty())
+        {
+            return None;
+        }
+        let pane = self.pane(self.cursor)?;
+        let r = pane.content;
+        let x = self.cursor.x - r.x as f64;
+        let y = self.cursor.y - r.y as f64;
+        if !(0.0..r.width as f64).contains(&x) || !(0.0..r.height as f64).contains(&y) {
+            return None;
+        }
+        let session = sessions.get_mut(&pane.id)?;
+        let term = session.term.lock();
+        if term.mode().intersects(TermMode::MOUSE_MODE) {
+            return None;
+        }
+        let (offset, skip) = session.motion.viewport(
+            term.grid().display_offset(),
+            term.history_size(),
+            Instant::now(),
+        );
+        let col = Column(x as usize / self.cell.width() as usize);
+        let line = Line(((y as u32 + skip) / self.cell.height()) as i32 - offset);
+        if col > term.last_column() || line > term.bottommost_line() || line < term.topmost_line() {
+            return None;
+        }
+        let link = links::at(term.grid(), GridPoint::new(line, col))?;
+        let waves = link.waves(r, self.cell, term.columns(), offset, skip);
+        Some((link, waves))
+    }
+    fn update_cursor(&mut self, sessions: &mut HashMap<Id, Session>) {
+        let waves = if self.capture.is_none() {
+            self.link(sessions)
+                .map(|(_, waves)| waves)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if waves != self.waves {
+            self.waves = waves;
+            self.window.request_redraw();
+        }
+        let icon = if self.command.is_none()
+            && self.capture.is_none()
+            && let Some(d) = self.resizing.or_else(|| self.divider())
+        {
+            if d.across {
+                CursorIcon::ColResize
+            } else {
+                CursorIcon::RowResize
+            }
+        } else if !self.waves.is_empty() {
+            CursorIcon::Pointer
+        } else {
+            CursorIcon::Default
+        };
+        self.window.set_cursor(icon);
     }
     fn place(&self, p: Point) -> Option<Place> {
         if self.tabs.on_bar(p.y) {
@@ -485,13 +578,35 @@ impl Frame {
         let (w, h) = self.tabs.minimum();
         self.window
             .set_min_inner_size(Some(PhysicalSize::new(w, h)));
-        self.panes = self.tabs.panes(self.size.width, self.size.height);
+        let bar = self.bar();
+        self.tabs.bar_start = Some(bar.start.clamp(
+            (self.tabs.active + 1).saturating_sub(bar.count),
+            self.tabs.active,
+        ));
+        self.resizing = None;
+        self.link_pressed = None;
+
         for (&id, s) in sessions.iter_mut() {
             if self.tabs.index(id).is_some() && s.window.id() != self.window.id() {
                 s.window = self.window.clone();
                 s.pointer = Default::default();
             }
         }
+        self.relayout(sessions);
+        self.update_title(sessions);
+    }
+    fn relayout(&mut self, sessions: &mut HashMap<Id, Session>) {
+        let next = self
+            .tabs
+            .layout(self.size.width, self.size.height, &mut self.dividers);
+        for pane in &self.panes {
+            if !next.iter().any(|p| p.id == pane.id)
+                && let Some(session) = sessions.get_mut(&pane.id)
+            {
+                session.motion.on_hidden();
+            }
+        }
+        self.panes = next;
         for pane in &self.panes {
             let r = pane.content;
             sessions
@@ -504,7 +619,6 @@ impl Frame {
         {
             session.pointer = Pointer::default();
         }
-        self.update_title(sessions);
         self.window.request_redraw();
     }
     fn update_title(&self, sessions: &HashMap<Id, Session>) {
@@ -528,7 +642,7 @@ impl Frame {
                     self.sync(sessions);
                 }
                 Err(error) => {
-                    eprintln!("Apus GPU recovery failed: {error}");
+                    eprintln!("Apus: {}: {error}", config::messages().recover);
                     self.retry_after = Some(Instant::now() + std::time::Duration::from_secs(1));
                     let window = Arc::downgrade(&self.window);
                     std::thread::spawn(move || {
@@ -542,7 +656,7 @@ impl Frame {
             }
         }
         let theme = self.command.as_ref().map_or(current, |c| &c.selected);
-        let menu = self.command.as_ref().map(|cmd| (cmd, config::get()));
+        let cfg = config::get();
         let mut labels = Labels::build(
             &self.tabs,
             self.size.width,
@@ -553,19 +667,30 @@ impl Frame {
                 self.hint
             },
             theme,
-            menu.as_ref()
-                .map(|(cmd, cfg)| (*cmd, cmd.visible(&cfg.themes, self.size.height))),
+            self.command
+                .as_ref()
+                .map(|cmd| (cmd, cmd.visible(&cfg.themes, self.size.height))),
             |id| {
                 let t = &sessions[&id].title;
                 if t.is_empty() {
-                    format!("Shell {id}")
+                    format!("{} {id}", cfg.language.messages().shell)
                 } else {
                     t.clone()
                 }
             },
         );
-        if !self.error_dismissed && self.command.is_none() {
-            labels.config_error(&config::get().errors);
+        if !self.error_dismissed && self.command.is_none() && self.dialog.is_none() {
+            labels.config_error(&cfg.errors, cfg.diagnostic_language.messages());
+        }
+        for divider in &self.dividers {
+            let color = if self.resizing.is_some_and(|d| d.line() == divider.line()) {
+                theme.accent
+            } else {
+                theme.surface
+            };
+            labels
+                .decorations
+                .push(apus::Decoration::Fill(divider.line(), color));
         }
         labels.split_preview = self.split_preview;
         let bar = self.bar();
@@ -575,6 +700,27 @@ impl Frame {
                 .draw(&self.tabs, &bar, self.hint, &mut labels, Instant::now())
         {
             self.window.request_redraw();
+        }
+        if let Some(dialog) = &self.dialog {
+            dialog.draw(&mut labels, self.size);
+        } else if self.tab_motion.drag.is_none() && self.capture.is_none() {
+            let waves = self
+                .link(sessions)
+                .map(|(_, waves)| waves)
+                .unwrap_or_default();
+            if self.waves.is_empty() != waves.is_empty() {
+                self.window.set_cursor(if waves.is_empty() {
+                    CursorIcon::Default
+                } else {
+                    CursorIcon::Pointer
+                });
+            }
+            self.waves = waves;
+            labels.foreground.extend(
+                self.waves
+                    .iter()
+                    .map(|r| apus::Decoration::Wave(*r, theme.accent)),
+            );
         }
         self.gpu
             .as_mut()
@@ -667,9 +813,9 @@ impl App {
     fn new_tab(&mut self, wid: WindowId) {
         if let Err(e) = self.open_shell(wid, Place::Bar(usize::MAX)) {
             if self.sessions.is_empty() {
-                panic!("Cannot start terminal: {e}");
+                fatal(config::messages().terminal, e);
             }
-            eprintln!("Cannot start tab: {e}");
+            eprintln!("Apus: {}: {e}", config::messages().tab);
         }
     }
     fn open_shell(&mut self, wid: WindowId, place: Place) -> std::io::Result<()> {
@@ -704,7 +850,7 @@ impl App {
         let wid = self
             .sessions
             .get(&id)
-            .ok_or_else(|| std::io::Error::other("pane closed"))?
+            .ok_or_else(|| std::io::Error::other(config::messages().pane_closed))?
             .window
             .id();
         match action {
@@ -715,9 +861,16 @@ impl App {
                 } else {
                     Place::Bar(usize::MAX)
                 };
-                self.open_shell(wid, place)
+                self.open_shell(wid, place).map_err(|e| {
+                    std::io::Error::other(format!("{}: {e}", config::messages().terminal))
+                })
             }
         }
+    }
+    fn close_window(&mut self, el: &ActiveEventLoop, wid: WindowId) {
+        self.sessions.retain(|_, s| s.window.id() != wid);
+        self.frames.get_mut(&wid).unwrap().tabs.list.clear();
+        self.refresh(el, wid);
     }
     fn refresh(&mut self, el: &ActiveEventLoop, wid: WindowId) {
         let f = self.frames.get_mut(&wid).unwrap();
@@ -848,7 +1001,7 @@ impl App {
                 let mut f = match Frame::create(el, pos, src.size, true) {
                     Ok(f) => f,
                     Err(e) => {
-                        eprintln!("Cannot create window: {e}");
+                        eprintln!("Apus: {}: {e}", config::messages().window);
                         return;
                     }
                 };
@@ -871,6 +1024,11 @@ impl App {
         let f = &self.frames[&wid];
         if f.capture.is_some() {
             return false;
+        }
+        if let Some(d) = f.divider() {
+            f.window.request_redraw();
+            self.frames.get_mut(&wid).unwrap().resizing = Some(d);
+            return true;
         }
         let p = f.cursor;
         let grab_x;
@@ -978,9 +1136,8 @@ impl App {
     fn set_theme(&mut self, wid: WindowId, theme: Theme) -> std::io::Result<()> {
         self.frames.get_mut(&wid).unwrap().command = None;
         self.update_appearance(config::get(), theme);
-        command::save(&config::active()).map_err(|e| {
-            std::io::Error::other(format!("theme applied but could not be saved: {e}"))
-        })
+        command::save(&config::active())
+            .map_err(|e| std::io::Error::other(format!("{}: {e}", config::messages().save_error)))
     }
 
     fn key(&mut self, el: &ActiveEventLoop, wid: WindowId, event: KeyEvent) {
@@ -1048,7 +1205,7 @@ impl App {
                             }),
                         };
                         if let Err(err) = result {
-                            eprintln!("Apus: could not copy selection: {err}");
+                            eprintln!("Apus: {}: {err}", config::messages().copy_error);
                         }
                     }
                     return;
@@ -1070,8 +1227,19 @@ impl App {
                             session.scroll(Scroll::Bottom);
                             session.write(keyboard::paste(&text, bracketed));
                         }
-                        Err(err) => eprintln!("Apus: could not paste: {err}"),
+                        Err(err) => {
+                            eprintln!("Apus: {}: {err}", config::messages().paste_error)
+                        }
                         _ => {}
+                    }
+                    return;
+                }
+                KeyCode::KeyZ if f.mods.shift_key() => {
+                    if !event.repeat && self.drag.is_none() && f.tabs.current().split() {
+                        let tab = &mut f.tabs.list[f.tabs.active];
+                        tab.maximized = !tab.maximized;
+                        f.sync(&mut self.sessions);
+                        f.update_cursor(&mut self.sessions);
                     }
                     return;
                 }
@@ -1125,7 +1293,8 @@ impl App {
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.frames.is_empty() {
-            let wid = self.add(Frame::new(el, None).unwrap());
+            let wid = self
+                .add(Frame::new(el, None).unwrap_or_else(|e| fatal(config::messages().window, e)));
             self.new_tab(wid)
         }
     }
@@ -1201,12 +1370,112 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(f) = self.frames.get_mut(&wid) else {
             return;
         };
+        if let Some(dialog) = &mut f.dialog {
+            let result = match &event {
+                WindowEvent::CloseRequested => return,
+                WindowEvent::CursorMoved { position, .. } => {
+                    f.inside = true;
+                    f.cursor = *position;
+                    let hover = closing::Dialog::hit(f.size, f.cursor);
+                    if hover != dialog.hovered {
+                        dialog.hovered = hover;
+                        f.window.request_redraw();
+                    }
+                    f.window.set_cursor(if hover.is_some() {
+                        CursorIcon::Pointer
+                    } else {
+                        CursorIcon::Default
+                    });
+                    return;
+                }
+                WindowEvent::KeyboardInput { event, .. }
+                    if event.state.is_pressed() && !event.repeat =>
+                {
+                    match event.logical_key {
+                        Key::Named(NamedKey::Escape) => Some(false),
+                        Key::Named(NamedKey::Enter) => Some(dialog.close_selected),
+                        Key::Named(
+                            ref key @ (NamedKey::Tab | NamedKey::ArrowLeft | NamedKey::ArrowRight),
+                        ) => {
+                            dialog.close_selected = match key {
+                                NamedKey::ArrowLeft => false,
+                                NamedKey::ArrowRight => true,
+                                _ => !dialog.close_selected,
+                            };
+                            f.window.request_redraw();
+                            return;
+                        }
+                        _ => return,
+                    }
+                }
+                WindowEvent::MouseInput {
+                    button: MouseButton::Left,
+                    state,
+                    ..
+                } => {
+                    let hit = closing::Dialog::hit(f.size, f.cursor);
+                    f.window.request_redraw();
+                    if state.is_pressed() {
+                        dialog.pressed = hit;
+                        return;
+                    }
+                    let Some(clicked) = dialog.pressed.take().filter(|p| Some(*p) == hit) else {
+                        return;
+                    };
+                    Some(clicked)
+                }
+                WindowEvent::KeyboardInput { .. }
+                | WindowEvent::Ime(_)
+                | WindowEvent::Touch(_)
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. } => return,
+                WindowEvent::CursorLeft { .. } => {
+                    dialog.hovered = None;
+                    dialog.pressed = None;
+                    f.window.request_redraw();
+                    None
+                }
+                WindowEvent::Focused(false) => {
+                    dialog.hovered = None;
+                    dialog.pressed = None;
+                    dialog.close_selected = false;
+                    f.window.request_redraw();
+                    None
+                }
+                _ => None,
+            };
+            if let Some(close) = result {
+                if close {
+                    self.close_window(el, wid);
+                } else {
+                    f.dialog = None;
+                    f.update_cursor(&mut self.sessions);
+                    f.window.request_redraw();
+                }
+                return;
+            }
+        }
         match event {
             WindowEvent::CloseRequested => {
                 self.cancel();
-                self.sessions.retain(|_, s| s.window.id() != wid);
-                self.frames.get_mut(&wid).unwrap().tabs.list.clear();
-                self.refresh(el, wid);
+                if self
+                    .sessions
+                    .values()
+                    .any(|s| s.window.id() == wid && s.leader.busy())
+                {
+                    let f = self.frames.get_mut(&wid).unwrap();
+                    f.command = None;
+                    f.resizing = None;
+                    f.link_pressed = None;
+                    if let Some(id) = f.capture.take() {
+                        self.sessions.get_mut(&id).unwrap().pointer = Pointer::default();
+                    }
+                    f.dialog = Some(closing::Dialog::default());
+                    f.window.set_cursor(CursorIcon::Default);
+                    f.window.request_redraw();
+                } else {
+                    self.close_window(el, wid);
+                }
             }
             WindowEvent::Resized(size) => {
                 // Keep pane, PTY and scissor bounds in the same space as the surface.
@@ -1225,6 +1494,9 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::RedrawRequested => f.draw(&mut self.sessions, &config::active()),
             WindowEvent::ModifiersChanged(m) => {
                 f.mods = m.state();
+                if self.drag.is_none() {
+                    f.update_cursor(&mut self.sessions);
+                }
                 if !f.mods.control_key() {
                     f.zoom_delta = 0.;
                 }
@@ -1250,6 +1522,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Focused(false) => {
                 f.mods = Default::default();
+                if f.resizing.take().is_some() {
+                    f.window.request_redraw();
+                }
+                f.link_pressed = None;
+                f.window.set_cursor(CursorIcon::Default);
                 f.capture = None;
                 for pane in &f.panes {
                     self.sessions.get_mut(&pane.id).unwrap().pointer = Default::default()
@@ -1258,8 +1535,33 @@ impl ApplicationHandler<UserEvent> for App {
                     self.cancel()
                 }
             }
+            WindowEvent::CursorLeft { .. } => {
+                f.inside = false;
+                f.link_pressed = None;
+                if !f.waves.is_empty() {
+                    f.waves.clear();
+                    f.window.request_redraw();
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
+                f.inside = true;
                 f.cursor = position;
+                if f.link_pressed
+                    .as_ref()
+                    .is_some_and(|(p, _)| (p.x - position.x).hypot(p.y - position.y) > 4.)
+                {
+                    f.link_pressed = None;
+                }
+                if let Some(divider) = &mut f.resizing {
+                    if divider.resize(&mut f.tabs.list[f.tabs.active].root, position.x, position.y)
+                    {
+                        f.relayout(&mut self.sessions);
+                    }
+                    return;
+                }
+                if self.drag.is_none() {
+                    f.update_cursor(&mut self.sessions);
+                }
                 if f.command.is_some() {
                     return;
                 }
@@ -1296,6 +1598,23 @@ impl ApplicationHandler<UserEvent> for App {
                     f.pointer(event, &mut self.sessions)
                 }
             }
+            WindowEvent::MouseInput {
+                button: MouseButton::Left,
+                state,
+                ..
+            } if f.resizing.is_some() => {
+                if !state.is_pressed() {
+                    if f.resizing.take().is_some() {
+                        f.window.request_redraw();
+                    }
+                    f.link_pressed = None;
+                    f.update_cursor(&mut self.sessions);
+                }
+            }
+            WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::Touch(_)
+                if f.resizing.is_some() => {}
             WindowEvent::MouseInput { state, .. }
                 if !f.error_dismissed
                     && f.command.is_none()
@@ -1345,10 +1664,48 @@ impl ApplicationHandler<UserEvent> for App {
                     self.release(el);
                     return;
                 }
-                self.frames
-                    .get_mut(&wid)
-                    .unwrap()
-                    .pointer(event, &mut self.sessions)
+                let f = self.frames.get_mut(&wid).unwrap();
+                if state.is_pressed() && f.capture.is_none() {
+                    f.link_pressed = f.link(&mut self.sessions).map(|(link, _)| (f.cursor, link));
+                }
+                f.pointer(event, &mut self.sessions);
+                if !state.is_pressed() {
+                    if let Some((_, pressed)) = f.link_pressed.take()
+                        && let Some((released, _)) = f.link(&mut self.sessions)
+                        && pressed == released
+                    {
+                        links::open(released.url);
+                    }
+                    f.update_cursor(&mut self.sessions);
+                }
+            }
+            WindowEvent::MouseWheel { .. } if f.link_pressed.is_some() => {
+                f.link_pressed = None;
+                f.pointer(event, &mut self.sessions);
+            }
+            WindowEvent::MouseWheel { delta, phase, .. }
+                if self.drag.is_none() && f.tabs.on_bar(f.cursor.y) && !f.mods.control_key() =>
+            {
+                let dominant = |x: f64, y: f64| if x.abs() > y.abs() { x } else { y };
+                let amount = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => dominant(x as f64, y as f64),
+                    MouseScrollDelta::PixelDelta(p) => dominant(p.x, p.y) / 40.,
+                };
+                if !amount.is_finite() {
+                    return;
+                }
+                if phase == TouchPhase::Started || f.bar_delta * amount < 0. {
+                    f.bar_delta = 0.;
+                }
+                f.bar_delta += amount;
+                let steps = f.bar_delta.trunc() as i32;
+                f.bar_delta = f.bar_delta.fract();
+                let bar = f.bar();
+                let start = bar.scroll(f.tabs.list.len(), steps);
+                if start != bar.start {
+                    f.tabs.bar_start = Some(start);
+                    f.window.request_redraw();
+                }
             }
             WindowEvent::MouseWheel { delta, phase, .. }
                 if self.drag.is_none() && f.mods.control_key() =>
@@ -1381,6 +1738,11 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 }
+fn fatal(reason: &str, error: impl std::fmt::Display) -> ! {
+    eprintln!("Apus: {reason}: {error}");
+    std::process::exit(1)
+}
+
 fn main() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--grapheme-span")) {
         if shell::print_span().is_err() {
@@ -1405,10 +1767,12 @@ fn main() {
         use winit::platform::x11::EventLoopBuilderExtX11;
         builder.with_x11();
     }
-    let el = builder.build().unwrap();
+    let el = builder
+        .build()
+        .unwrap_or_else(|e| fatal(config::messages().event_loop, e));
     let mut app = App {
         control: control::listen(el.create_proxy())
-            .map_err(|e| eprintln!("Apus: control socket: {e}"))
+            .map_err(|e| eprintln!("Apus: {}: {e}", config::messages().socket))
             .ok(),
         clipboard: None,
         events: el.create_proxy(),
@@ -1423,5 +1787,6 @@ fn main() {
     if let Some(watcher) = watcher {
         watcher.start(el.create_proxy());
     }
-    el.run_app(&mut app).unwrap()
+    el.run_app(&mut app)
+        .unwrap_or_else(|e| fatal(config::messages().event_loop, e))
 }

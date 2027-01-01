@@ -134,6 +134,16 @@ impl Renderer {
         )
     }
 
+    /// Reassign a renderer on the same device, font family and cell size.
+    /// The next capture must ignore damage hints from the previous terminal.
+    pub fn reset_for_pane(&mut self) {
+        self.screen.invalidate();
+        self.full_snapshot.clear();
+        self.labels_resident = false;
+        self.valid = false;
+        self.grid_stale = true;
+    }
+
     pub fn cell_size(&self) -> CellSize {
         self.cell
     }
@@ -773,7 +783,17 @@ impl Scatter {
 pub enum Decoration {
     Fill(screen::Rect, u32),
     Tint(screen::Rect, u32),
-    Tab { bounds: screen::Rect, source_x: u32 },
+    Wave(screen::Rect, u32),
+    /// Bounds, RGB and cubic superellipse corner extent in pixels.
+    Superellipse(screen::Rect, u32, u8),
+    Panel {
+        bounds: screen::Rect,
+        source_y: u32,
+    },
+    Tab {
+        bounds: screen::Rect,
+        source_x: u32,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -819,6 +839,25 @@ fn paint(
         for &item in items {
             // Triangle 1 is a solid RGB fill, triangle 2 shifts the label row.
             let (r, vertices, data) = match item {
+                Decoration::Superellipse(r, rgb, radius) => {
+                    // Keep the draw self-contained: triangle index carries the
+                    // dimensions, instance index carries corner extent and colour.
+                    debug_assert!(r.width < 4096 && r.height < 4096);
+                    let first = 12 + 3 * (r.width | (r.height << 12));
+                    (
+                        r,
+                        first..first + 3,
+                        (rgb & 0xffffff) | (u32::from(radius.clamp(1, 31)) << 24),
+                    )
+                }
+                Decoration::Wave(r, rgb) => {
+                    (r, 3..6, (rgb & 0xffffff) | 0x4000000 | ((r.y & 3) << 27))
+                }
+                Decoration::Panel { bounds, source_y } => (
+                    bounds,
+                    9..12,
+                    ((bounds.x % crate::CELL_WIDTH) << 17) | (65536 + bounds.y - source_y),
+                ),
                 Decoration::Tint(r, rgb) => (r, 3..6, (rgb & 0xffffff) | 0x2000000),
                 Decoration::Fill(r, rgb) => (r, 3..6, rgb & 0xffffff),
                 Decoration::Tab { bounds, source_x } => (bounds, 6..9, 65536 + bounds.x - source_x),
@@ -829,7 +868,20 @@ fn paint(
                 continue;
             }
             pass.set_scissor_rect(r.x, r.y, w, h);
-            pass.draw(vertices, data..data + 1);
+            if matches!(item, Decoration::Superellipse(..)) {
+                pass.set_viewport(r.x as f32, r.y as f32, w as f32, h as f32, 0., 1.);
+                pass.draw(vertices, data..data + 1);
+                pass.set_viewport(
+                    0.,
+                    0.,
+                    target.width() as f32,
+                    target.height() as f32,
+                    0.,
+                    1.,
+                );
+            } else {
+                pass.draw(vertices, data..data + 1);
+            }
             area += u64::from(w) * u64::from(h);
         }
         area

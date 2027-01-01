@@ -273,7 +273,8 @@ impl Fonts {
         let faces = Self::sources();
         assert!(
             faces.iter().any(|source| source.face().is_some()),
-            "Install fontconfig and a monospace font"
+            "{}",
+            crate::config::messages().fonts
         );
         Self {
             faces,

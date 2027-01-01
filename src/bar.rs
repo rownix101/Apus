@@ -14,13 +14,21 @@ pub struct Bar {
 impl Bar {
     pub fn new(tabs: &Tabs, width: u32) -> Self {
         let cols = (width / W).saturating_sub(3).max(1);
-        let count = tabs.list.len().min((cols / 6).max(1) as usize);
-        let start = (tabs.active / count * count).min(tabs.list.len() - count);
+        let count = tabs.list.len().min((cols / 12).max(1) as usize);
+        let start = tabs
+            .bar_start
+            .unwrap_or_else(|| tabs.active / count * count)
+            .min(tabs.list.len() - count);
         Self {
             start,
             count,
             width: (cols / count as u32).min(22),
         }
+    }
+    pub fn scroll(&self, len: usize, steps: i32) -> usize {
+        self.start
+            .saturating_add_signed(-(steps as isize))
+            .min(len - self.count)
     }
     pub fn hit(&self, x: u32) -> usize {
         self.start + (x / (self.width * W)) as usize
@@ -56,16 +64,18 @@ impl Bar {
 pub struct Labels<'a> {
     pub split_preview: Option<apus::Rect>,
     pub decorations: Vec<apus::Decoration>,
+    pub foreground: Vec<apus::Decoration>,
     pub overlay: usize,
     pub focus: Id,
     pub gutter: u32,
+    pub language: apus::config::Language,
     pub theme: &'a Theme,
     pub cells: Vec<[u32; 4]>,
     pub cols: u32,
     pub lines: Vec<u32>,
 }
 impl<'a> Labels<'a> {
-    fn label(&mut self, x: u32, y: u32, width: u32, (fg, bg): (u32, u32), text: &str) {
+    pub fn label(&mut self, x: u32, y: u32, width: u32, (fg, bg): (u32, u32), text: &str) {
         let start = self.lines.binary_search(&y).unwrap() * self.cols as usize + x as usize;
         let cells = &mut self.cells[start..start + width as usize];
         cells.fill([' ' as u32, fg, bg, 0]);
@@ -100,7 +110,7 @@ impl<'a> Labels<'a> {
         if show_tabs {
             lines.push(0);
         }
-        if tabs.current().split() {
+        if tabs.current().headers() {
             lines.extend(panes.iter().map(|p| p.body.y / H - 1));
         }
         let overlay = command.map_or(0, |(_, themes)| themes.len() + 2);
@@ -108,11 +118,14 @@ impl<'a> Labels<'a> {
         lines.sort_unstable();
         lines.dedup();
         let rows = lines.len() as u32;
+        let language = apus::config::get().language;
         let mut labels = Self {
+            language,
             decorations: Vec::new(),
+            foreground: Vec::new(),
             split_preview: None,
             focus: tabs.current().focus,
-            gutter: if tabs.current().split() {
+            gutter: if tabs.current().headers() {
                 theme.bar
             } else {
                 theme.bg
@@ -137,7 +150,13 @@ impl<'a> Labels<'a> {
                 let content = bar.width - bar.close_width();
                 let n = (num.len() as u32).min(content);
                 labels.label(x, 0, n, badge, &num);
-                let prefix = if tab.split() { "│ " } else { "" };
+                let prefix = if tab.maximized {
+                    "↗ "
+                } else if tab.split() {
+                    "│ "
+                } else {
+                    ""
+                };
                 labels.label(
                     x + n,
                     0,
@@ -177,15 +196,15 @@ impl<'a> Labels<'a> {
             let id = p.id;
             let preview = match hint {
                 Some(Place::Split(target, side)) if target == id => Some(match side {
-                    Side::Left => "← 左分屏",
-                    Side::Right => "→ 右分屏",
-                    Side::Top => "↑ 上分屏",
-                    Side::Bottom => "↓ 下分屏",
+                    Side::Left => language.messages().left,
+                    Side::Right => language.messages().right,
+                    Side::Top => language.messages().above,
+                    Side::Bottom => language.messages().below,
                 }),
                 _ => None,
             };
             let r = p.body;
-            if tabs.current().split() {
+            if tabs.current().headers() {
                 let c = p.content;
                 let dx = c.x - r.x;
                 let dy = c.y - r.y;
@@ -226,7 +245,10 @@ impl<'a> Labels<'a> {
                         marker,
                     );
                 }
-            } else if show_tabs && let Some(text) = preview {
+            } else if show_tabs
+                && (bar.start..bar.start + bar.count).contains(&tabs.active)
+                && let Some(text) = preview
+            {
                 labels.label(
                     (tabs.active - bar.start) as u32 * bar.width,
                     0,
@@ -242,7 +264,7 @@ impl<'a> Labels<'a> {
         labels
     }
 
-    pub fn config_error(&mut self, errors: &[String]) {
+    pub fn config_error(&mut self, errors: &[String], m: &apus::i18n::Messages) {
         let Some(first) = errors.first() else { return };
         let rows = ERROR_ROWS;
         // Overlay the warning after the panes, keeping other split headers intact.
@@ -255,23 +277,17 @@ impl<'a> Labels<'a> {
             std::iter::repeat_n([' ' as u32, colors.0, colors.1, 0], (rows * w) as usize),
         );
         self.overlay = rows as usize;
-        let (file, reason) = first.split_once(": ").unwrap_or(("config", first));
+        let (file, reason) = first.split_once(": ").unwrap_or(("config.toml", first));
         let file = file.rsplit('/').next().unwrap_or(file);
         self.label(
             0,
             0,
             w,
             colors,
-            &format!(" Config error ({})  {file}", errors.len()),
+            &format!(" {} ({})  {file}", m.config_error, errors.len()),
         );
         self.label(0, 1, w, colors, &format!(" {reason}"));
-        self.label(
-            0,
-            2,
-            w,
-            colors,
-            " Esc  Dismiss    apus --check-config  Details",
-        );
+        self.label(0, 2, w, colors, m.dismiss);
     }
 
     fn menu(&mut self, cmd: &Command, themes: &[Theme]) {
@@ -282,7 +298,13 @@ impl<'a> Labels<'a> {
         let cursor = (3 + input.len() as u32).min(w - 1);
         self.label(cursor, 0, 1, (t.bg, t.accent), " ");
         if cmd.input.is_empty() && w > 20 {
-            self.label(5, 0, w - 5, (t.muted, t.surface), "theme <name>");
+            self.label(
+                5,
+                0,
+                w - 5,
+                (t.muted, t.surface),
+                self.language.messages().placeholder,
+            );
         }
         for (i, item) in themes.iter().enumerate() {
             let y = i as u32 + 1;
@@ -320,12 +342,9 @@ impl<'a> Labels<'a> {
             }
         }
         let (fg, hint) = if cmd.error {
-            (t.ansi[1], " Invalid command   theme <name>")
+            (t.ansi[1], self.language.messages().bad_command)
         } else {
-            (
-                t.muted,
-                " ↑↓ Preview    Tab Complete    Enter Save    Esc Cancel",
-            )
+            (t.muted, self.language.messages().hint)
         };
         self.label(0, themes.len() as u32 + 1, w, (fg, t.surface), hint);
     }
@@ -360,7 +379,10 @@ mod tests {
         assert_eq!(after.height, before.height + H);
         let mut labels = build(&tabs, None);
         assert!(labels.lines.is_empty());
-        labels.config_error(&["/tmp/themes/dusk.toml: line 5: invalid color".into()]);
+        labels.config_error(
+            &["/tmp/themes/dusk.toml: line 5: invalid color".into()],
+            labels.language.messages(),
+        );
         assert_eq!(labels.lines, [0, 1, 2]);
         assert_eq!(labels.overlay, 3);
         let message: String = labels
@@ -383,6 +405,7 @@ mod tests {
     fn close_targets_match_visible_buttons() {
         let tabs = Tabs {
             hide_bar: false,
+            bar_start: None,
             list: (1..=10).map(Tab::single).collect(),
             active: 9,
         };
@@ -410,6 +433,7 @@ mod tests {
         for active in 0..30 {
             let tabs = Tabs {
                 hide_bar: false,
+                bar_start: None,
                 list: (0..30).map(Tab::single).collect(),
                 active,
             };

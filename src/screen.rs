@@ -431,6 +431,14 @@ pub struct Screen {
 }
 
 impl Screen {
+    pub fn invalidate(&mut self) {
+        // A zero-sized view forces a full scan and resets the row ring while
+        // preserving scratch allocations. Never reuse the old navigation page.
+        self.view = View::default();
+        self.active = 0;
+        self.fade = 0;
+    }
+
     pub fn capture<T: EventListener>(
         &mut self,
         term: &mut Term<T>,
@@ -480,11 +488,8 @@ impl Screen {
 
     fn collect_damage<T: EventListener>(&mut self, term: &mut Term<T>, next: View, reflow: bool) {
         let (rows, cols) = (next.rows, next.cols);
-        let mut scan = reflow
-            || self.reset
-            || next.offset != self.view.offset
-            || next.offset != term.grid().display_offset() as i32;
-        match term.damage() {
+        let mut scan = reflow || self.reset || next.offset != self.view.offset;
+        match term.damage_at(next.offset as usize) {
             TermDamage::Full => scan = true,
             TermDamage::Partial(lines) if !scan => self.bounds.extend(lines),
             _ => {}

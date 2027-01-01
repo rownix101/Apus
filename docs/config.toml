@@ -2,3 +2,6 @@
 # 删除 theme 这一行即可跟随主题面板上次保存的选择。
 theme = "dusk"
 show_tabs = false
+
+# auto 跟随系统，也可指定 en、zh-CN、zh-TW、ja、ko、es、fr、de、pt-BR 或 ru。
+language = "auto"

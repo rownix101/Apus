@@ -119,7 +119,16 @@ where
 
         loop {
             // Read from the PTY.
-            match self.pty.reader().read(&mut buf[unprocessed..]) {
+            let read = self.pty.reader().read(&mut buf[unprocessed..]);
+            // A Linux slave close reports EIO after its last bytes. Parse any
+            // buffered output even if the terminal lock was busy on the last read.
+            #[cfg(target_os = "linux")]
+            let read = match read {
+                Err(err) if err.raw_os_error() == Some(libc::EIO) => Ok(0),
+                result => result,
+            };
+            let eof = matches!(read, Ok(0));
+            match read {
                 // This is received on Windows/macOS when no more data is readable from the PTY.
                 Ok(0) if unprocessed == 0 => break,
                 Ok(got) => unprocessed += got,
@@ -139,7 +148,7 @@ where
                 Some(terminal) => terminal,
                 None => terminal.insert(match self.terminal.try_lock_unfair() {
                     // Force block if we are at the buffer size limit.
-                    None if unprocessed >= READ_BUFFER_SIZE => self.terminal.lock_unfair(),
+                    None if eof || unprocessed >= READ_BUFFER_SIZE => self.terminal.lock_unfair(),
                     None => continue,
                     Some(terminal) => terminal,
                 }),
@@ -207,7 +216,8 @@ where
             let mut state = State::default();
             let mut buf = [0u8; READ_BUFFER_SIZE];
 
-            let poll_opts = PollMode::Level;
+            let mut poll_opts = PollMode::Level;
+            let mut hung_up = false;
             let mut interest = PollingEvent::readable(0);
 
             // Register TTY through EventedRW interface.
@@ -272,30 +282,33 @@ where
                         },
 
                         tty::PTY_READ_WRITE_TOKEN => {
+                            // HUP remains level-ready until the master is closed.
+                            // Keep SIGCHLD level-triggered, but only wake on new
+                            // master edges until a reopened slave sends data.
+                            #[cfg(target_os = "linux")]
+                            if event.is_interrupt() != hung_up {
+                                hung_up = event.is_interrupt();
+                                poll_opts = if hung_up { PollMode::Edge } else { PollMode::Level };
+                                interest.writable = false;
+                                if let Err(err) = self.pty.reregister(&self.poll, interest, poll_opts) {
+                                    error!("Error changing PTY poll mode: {err}");
+                                    break 'event_loop;
+                                }
+                            }
+                            #[cfg(not(target_os = "linux"))]
                             if event.is_interrupt() {
-                                // Don't try to do I/O on a dead PTY.
                                 continue;
                             }
 
-                            if event.readable {
+                            if event.readable || hung_up {
                                 if let Err(err) = self.pty_read(&mut state, &mut buf, pipe.as_mut())
                                 {
-                                    // On Linux, a `read` on the master side of a PTY can fail
-                                    // with `EIO` if the client side hangs up.  In that case,
-                                    // just loop back round for the inevitable `Exited` event.
-                                    // This sucks, but checking the process is either racy or
-                                    // blocking.
-                                    #[cfg(target_os = "linux")]
-                                    if err.raw_os_error() == Some(libc::EIO) {
-                                        continue;
-                                    }
-
                                     error!("Error reading from PTY in event loop: {err}");
                                     break 'event_loop;
                                 }
                             }
 
-                            if event.writable {
+                            if event.writable && !hung_up {
                                 if let Err(err) = self.pty_write(&mut state) {
                                     error!("Error writing to PTY in event loop: {err}");
                                     break 'event_loop;
@@ -304,6 +317,13 @@ where
                         },
                         _ => (),
                     }
+                }
+
+                if hung_up {
+                    // No slave can receive input. Do not queue it indefinitely.
+                    state.writing = None;
+                    state.write_list.clear();
+                    continue;
                 }
 
                 // On a channel-only wakeup the Linux master is nonblocking. Try

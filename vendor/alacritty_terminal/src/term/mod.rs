@@ -486,6 +486,13 @@ impl<T> Term<T> {
     /// [`reset_damage`]: Self::reset_damage
     #[must_use]
     pub fn damage(&mut self) -> TermDamage<'_> {
+        self.damage_at(self.grid.display_offset())
+    }
+
+    /// Clip and translate damage for an animated viewport. Its top row may
+    /// differ from the grid's destination until the scroll has settled.
+    #[must_use]
+    pub fn damage_at(&mut self, display_offset: usize) -> TermDamage<'_> {
         // Ensure the entire terminal is damaged after entering insert mode.
         // Leaving is handled in the ansi handler.
         if self.mode.contains(TermMode::INSERT) {
@@ -511,7 +518,6 @@ impl<T> Term<T> {
 
         // NOTE: damage which changes all the content when the display offset is non-zero (e.g.
         // scrolling) is handled via full damage.
-        let display_offset = self.grid().display_offset();
         TermDamage::Partial(TermDamageIterator::new(&self.damage.lines, display_offset))
     }
 
@@ -765,9 +771,7 @@ impl<T> Term<T> {
         }
 
         mem::swap(&mut self.keyboard_mode_stack, &mut self.inactive_keyboard_mode_stack);
-        let keyboard_mode =
-            self.keyboard_mode_stack.last().copied().unwrap_or(KeyboardModes::NO_MODE).into();
-        self.set_keyboard_mode(keyboard_mode, KeyboardModesApplyBehavior::Replace);
+        self.sync_keyboard_mode();
 
         mem::swap(&mut self.grid, &mut self.inactive_grid);
         self.mode ^= TermMode::ALT_SCREEN;
@@ -1313,16 +1317,21 @@ impl<T> Term<T> {
     }
 
     #[inline]
-    fn set_keyboard_mode(&mut self, mode: TermMode, apply: KeyboardModesApplyBehavior) {
-        let active_mode = self.mode & TermMode::KITTY_KEYBOARD_PROTOCOL;
-        self.mode &= !TermMode::KITTY_KEYBOARD_PROTOCOL;
-        let new_mode = match apply {
-            KeyboardModesApplyBehavior::Replace => mode,
-            KeyboardModesApplyBehavior::Union => active_mode.union(mode),
-            KeyboardModesApplyBehavior::Difference => active_mode.difference(mode),
-        };
-        trace!("Setting keyboard mode to {new_mode:?}");
-        self.mode |= new_mode;
+    fn sync_keyboard_mode(&mut self) {
+        let active = self.keyboard_mode_stack.last().copied().unwrap_or(KeyboardModes::NO_MODE);
+        self.mode.remove(TermMode::KITTY_KEYBOARD_PROTOCOL);
+        self.mode.insert(active.into());
+    }
+
+    // CUP and CPR use coordinates relative to the top margin in origin mode.
+    #[inline]
+    fn cursor_row(&self) -> Line {
+        let line = self.grid.cursor.point.line;
+        if self.mode.contains(TermMode::ORIGIN) {
+            cmp::max(line - self.scroll_region.start, Line(0))
+        } else {
+            line
+        }
     }
 }
 
@@ -1643,7 +1652,7 @@ impl<T: EventListener> Handler for Term<T> {
         };
 
         self.damage_cursor();
-        self.grid.cursor.point.line = cmp::max(cmp::min(line + y_offset, max_y), Line(0));
+        self.grid.cursor.point.line = cmp::max(cmp::min(line + y_offset, max_y), y_offset);
         self.grid.cursor.point.column = cmp::min(col, self.last_column());
         self.damage_cursor();
         self.grid.cursor.input_needs_wrap = false;
@@ -1658,7 +1667,7 @@ impl<T: EventListener> Handler for Term<T> {
     #[inline]
     fn goto_col(&mut self, col: usize) {
         trace!("Going to column: {col}");
-        self.goto(self.grid.cursor.point.line.0, col)
+        self.goto(self.cursor_row().0, col)
     }
 
     #[inline]
@@ -1694,7 +1703,7 @@ impl<T: EventListener> Handler for Term<T> {
     fn move_up(&mut self, lines: usize) {
         trace!("Moving up: {lines}");
 
-        let line = self.grid.cursor.point.line - lines;
+        let line = self.cursor_row() - lines;
         if self.shell_vertical(line) { return; }
         let column = self.grid.cursor.point.column;
         self.goto(line.0, column.0)
@@ -1704,7 +1713,7 @@ impl<T: EventListener> Handler for Term<T> {
     fn move_down(&mut self, lines: usize) {
         trace!("Moving down: {lines}");
 
-        let line = self.grid.cursor.point.line + lines;
+        let line = self.cursor_row() + lines;
         if self.shell_vertical(line) { return; }
         let column = self.grid.cursor.point.column;
         self.goto(line.0, column.0)
@@ -1776,7 +1785,7 @@ impl<T: EventListener> Handler for Term<T> {
         trace!("Pushing `{mode:?}` keyboard mode into the stack");
 
         if self.keyboard_mode_stack.len() >= KEYBOARD_MODE_STACK_MAX_DEPTH {
-            let removed = self.title_stack.remove(0);
+            let removed = self.keyboard_mode_stack.remove(0);
             trace!(
                 "Removing '{removed:?}' from bottom of keyboard mode stack that exceeds its \
                  maximum depth"
@@ -1784,7 +1793,7 @@ impl<T: EventListener> Handler for Term<T> {
         }
 
         self.keyboard_mode_stack.push(mode);
-        self.set_keyboard_mode(mode.into(), KeyboardModesApplyBehavior::Replace);
+        self.sync_keyboard_mode();
     }
 
     #[inline]
@@ -1798,8 +1807,7 @@ impl<T: EventListener> Handler for Term<T> {
         self.keyboard_mode_stack.truncate(new_len);
 
         // Reload active mode.
-        let mode = self.keyboard_mode_stack.last().copied().unwrap_or(KeyboardModes::NO_MODE);
-        self.set_keyboard_mode(mode.into(), KeyboardModesApplyBehavior::Replace);
+        self.sync_keyboard_mode();
     }
 
     #[inline]
@@ -1808,7 +1816,16 @@ impl<T: EventListener> Handler for Term<T> {
             return;
         }
 
-        self.set_keyboard_mode(mode.into(), apply);
+        if self.keyboard_mode_stack.is_empty() {
+            self.keyboard_mode_stack.push(KeyboardModes::NO_MODE);
+        }
+        let active = self.keyboard_mode_stack.last_mut().unwrap();
+        match apply {
+            KeyboardModesApplyBehavior::Replace => *active = mode,
+            KeyboardModesApplyBehavior::Union => active.insert(mode),
+            KeyboardModesApplyBehavior::Difference => active.remove(mode),
+        }
+        self.sync_keyboard_mode();
     }
 
     #[inline]
@@ -1821,7 +1838,7 @@ impl<T: EventListener> Handler for Term<T> {
             },
             6 => {
                 let pos = self.grid.cursor.point;
-                let text = format!("\x1b[{};{}R", pos.line + 1, pos.column + 1);
+                let text = format!("\x1b[{};{}R", self.cursor_row() + 1, pos.column + 1);
                 self.event_proxy.send_event(Event::PtyWrite(text));
             },
             _ => debug!("unknown device status query: {arg}"),
@@ -1832,7 +1849,7 @@ impl<T: EventListener> Handler for Term<T> {
     fn move_down_and_cr(&mut self, lines: usize) {
         trace!("Moving down and cr: {lines}");
 
-        let line = self.grid.cursor.point.line + lines;
+        let line = self.cursor_row() + lines;
         self.goto(line.0, 0)
     }
 
@@ -1840,7 +1857,7 @@ impl<T: EventListener> Handler for Term<T> {
     fn move_up_and_cr(&mut self, lines: usize) {
         trace!("Moving up and cr: {lines}");
 
-        let line = self.grid.cursor.point.line - lines;
+        let line = self.cursor_row() - lines;
         self.goto(line.0, 0)
     }
 
@@ -2033,10 +2050,9 @@ impl<T: EventListener> Handler for Term<T> {
         let bg = cursor.template.bg;
 
         // Ensure deleting within terminal bounds.
-        let count = cmp::min(count, columns);
-
         let start = cursor.point.column.0;
-        let end = cmp::min(start + count, columns - 1);
+        let count = cmp::min(count, columns - start);
+        let end = start + count;
         let num_cells = columns - end;
 
         let line = cursor.point.line;
@@ -2269,7 +2285,7 @@ impl<T: EventListener> Handler for Term<T> {
                 let cursor = self.grid.cursor.point;
 
                 // If clearing more than one line.
-                if cursor.line > 1 {
+                if cursor.line > 0 {
                     // Fully clear all lines before the current line.
                     self.grid.reset_region(..cursor.line);
                 }
@@ -2355,7 +2371,7 @@ impl<T: EventListener> Handler for Term<T> {
         self.scroll_region = Line(0)..Line(self.screen_lines() as i32);
         self.tabs = TabStops::new(self.columns());
         self.title_stack = Vec::new();
-        self.title = None;
+        self.set_title(None);
         self.selection = None;
         self.vi_mode_cursor = Default::default();
         self.keyboard_mode_stack = Default::default();
@@ -2551,7 +2567,10 @@ impl<T: EventListener> Handler for Term<T> {
             NamedPrivateMode::Utf8Mouse => self.mode.remove(TermMode::UTF8_MOUSE),
             NamedPrivateMode::AlternateScroll => self.mode.remove(TermMode::ALTERNATE_SCROLL),
             NamedPrivateMode::LineWrap => self.mode.remove(TermMode::LINE_WRAP),
-            NamedPrivateMode::Origin => self.mode.remove(TermMode::ORIGIN),
+            NamedPrivateMode::Origin => {
+                self.mode.remove(TermMode::ORIGIN);
+                self.goto(0, 0);
+            },
             NamedPrivateMode::ColumnMode => self.deccolm(),
             NamedPrivateMode::BlinkingCursor => {
                 let style = self.cursor_style.get_or_insert(self.config.default_cursor_style);
@@ -2674,7 +2693,7 @@ impl<T: EventListener> Handler for Term<T> {
     #[inline]
     fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>) {
         // Fallback to the last line as default.
-        let bottom = bottom.unwrap_or_else(|| self.screen_lines());
+        let bottom = bottom.unwrap_or(self.screen_lines()).min(self.screen_lines());
 
         if top >= bottom {
             debug!("Invalid scrolling region: ({top};{bottom})");
@@ -2690,9 +2709,7 @@ impl<T: EventListener> Handler for Term<T> {
 
         trace!("Setting scrolling region: ({start};{end})");
 
-        let screen_lines = Line(self.screen_lines() as i32);
-        self.scroll_region.start = cmp::min(start, screen_lines);
-        self.scroll_region.end = cmp::min(end, screen_lines);
+        self.scroll_region = start..end;
         self.goto(0, 0);
     }
 
@@ -2741,6 +2758,11 @@ impl<T: EventListener> Handler for Term<T> {
     fn set_title(&mut self, title: Option<String>) {
         trace!("Setting title to '{title:?}'");
 
+        // Repeated OSC titles otherwise queue a native title update and redraw
+        // for every occurrence, even when the PTY wakeups are coalesced.
+        if self.title == title {
+            return;
+        }
         self.title.clone_from(&title);
 
         let title_event = match title {

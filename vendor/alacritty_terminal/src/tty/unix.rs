@@ -100,7 +100,7 @@ fn get_pw_entry(buf: &mut [i8; 1024]) -> Result<Passwd<'_>> {
 }
 
 pub struct Pty {
-    child: Child,
+    child: Option<Child>,
     file: File,
     signals: UnixStream,
     sig_id: SigId,
@@ -108,7 +108,7 @@ pub struct Pty {
 
 impl Pty {
     pub fn child(&self) -> &Child {
-        &self.child
+        self.child.as_ref().unwrap()
     }
 
     pub fn file(&self) -> &File {
@@ -279,9 +279,8 @@ pub fn from_fd(config: &Options, window_id: u64, master: OwnedFd, slave: OwnedFd
     let (signals, sig_id) = {
         let (sender, recv) = UnixStream::pair()?;
 
-        // Register the recv end of the pipe for SIGCHLD.
-        let sig_id = signal_pipe::register(sigconsts::SIGCHLD, sender)?;
         recv.set_nonblocking(true)?;
+        let sig_id = signal_pipe::register(sigconsts::SIGCHLD, sender)?;
         (recv, sig_id)
     };
 
@@ -293,30 +292,65 @@ pub fn from_fd(config: &Options, window_id: u64, master: OwnedFd, slave: OwnedFd
                 set_nonblocking(master_fd);
             }
 
-            Ok(Pty { child, file: File::from(master), signals, sig_id })
+            Ok(Pty { child: Some(child), file: File::from(master), signals, sig_id })
         },
-        Err(err) => Err(Error::new(
-            err.kind(),
-            format!(
-                "Failed to spawn command '{}': {}",
-                builder.get_program().to_string_lossy(),
-                err
-            ),
-        )),
+        Err(err) => {
+            // No Pty will be dropped to release the signal handler's socket.
+            unregister_signal(sig_id);
+            Err(Error::new(
+                err.kind(),
+                format!("Failed to spawn command '{}': {err}", builder.get_program().to_string_lossy()),
+            ))
+        },
     }
+}
+
+// A child can ignore SIGHUP indefinitely. Share one reaper across closed
+// panes so neither the terminal nor a dedicated thread waits for each child.
+fn reap(child: Child) {
+    use std::sync::{LazyLock, mpsc};
+    use std::time::Duration;
+
+    static REAPER: LazyLock<mpsc::Sender<Child>> = LazyLock::new(|| {
+        let (tx, rx) = mpsc::channel::<Child>();
+        std::thread::Builder::new()
+            .name("PTY reaper".into())
+            .spawn(move || {
+                let mut pending = Vec::new();
+                while let Ok(child) = rx.recv() {
+                    pending.push(child);
+                    while !pending.is_empty() {
+                        pending.retain_mut(|child| match child.try_wait() {
+                            Ok(status) => status.is_none(),
+                            Err(err) => {
+                                error!("Failed to reap PTY child: {err}");
+                                err.kind() == ErrorKind::Interrupted
+                            },
+                        });
+                        if !pending.is_empty() {
+                            std::thread::sleep(Duration::from_millis(100));
+                            pending.extend(rx.try_iter());
+                        }
+                    }
+                }
+            })
+            .expect("failed to start PTY reaper");
+        tx
+    });
+    let _ = REAPER.send(child);
 }
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        // Make sure the PTY is terminated properly.
-        unsafe {
-            libc::kill(self.child.id() as i32, libc::SIGHUP);
-        }
-
-        // Clear signal-hook handler.
         unregister_signal(self.sig_id);
-
-        let _ = self.child.wait();
+        let Some(mut child) = self.child.take() else { return };
+        // next_child_event may already have reaped it. Never signal a reused PID.
+        if matches!(child.try_wait(), Ok(None)) {
+            unsafe {
+                libc::kill(child.id() as i32, libc::SIGHUP);
+            }
+            reap(child);
+        }
     }
 }
 
@@ -392,7 +426,7 @@ impl EventedPty for Pty {
         }
 
         // Match on the child process.
-        match self.child.try_wait() {
+        match self.child.as_mut().unwrap().try_wait() {
             Err(err) => {
                 error!("Error checking child process termination: {err}");
                 None

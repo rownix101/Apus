@@ -16,25 +16,6 @@ use std::{
     time::Duration,
 };
 
-const HELP: &str = "Apus commands:
-  apus help                          Show this help
-  apus --check-config                Validate configuration and themes
-  apus theme list                    List available themes
-  apus theme <name>                  Apply and save a theme
-  apus split <left|right|top|bottom> Open a shell beside this pane
-  apus tab new                       Open a shell in a new tab
-
-Keyboard shortcuts:
-  Alt+1 ... Alt+9                    Select tab 1 through 9 from the left
-  Ctrl+Tab / Ctrl+Shift+Tab          Next / previous tab
-  Ctrl+Shift+T                       Open a new tab
-  Ctrl+Shift+W                       Close the current pane
-  Ctrl+Shift+M                       Move pane to another Apus window
-  Ctrl+Shift+P                       Toggle the theme panel
-  Ctrl+Shift+C / Ctrl+Shift+V        Copy / paste
-  Ctrl++ or Ctrl+= / Ctrl+-          Zoom in / out
-  Ctrl+0                             Reset zoom
-  Shift+PageUp / Shift+PageDown      Scroll up / down one page";
 const COMMANDS: &[&str] = &["help", "theme", "split", "tab"];
 const SIDES: &[(&str, Side)] = &[
     ("left", Side::Left),
@@ -117,36 +98,62 @@ pub fn cli() -> io::Result<bool> {
         ["--check-config"] => {
             config::init();
             let config = config::get();
+            let m = config.diagnostic_language.messages();
             if !config.errors.is_empty() {
                 return Err(io::Error::other(format!(
-                    "{} configuration error(s)",
+                    "{}: {}",
+                    m.errors,
                     config.errors.len()
                 )));
             }
-            println!("Configuration OK ({} themes)", config.themes.len());
+            println!("{} ({}: {})", m.valid, m.themes, config.themes.len());
         }
-        ["help" | "--help" | "-h"] => println!("{HELP}"),
+        ["help" | "--help" | "-h"] => {
+            config::init();
+            println!("{}", config::messages().help_text());
+        }
         ["theme", "list"] => list_themes(),
         [cmd, ..] if COMMANDS.contains(cmd) => {
+            // Successful requests use the server's live configuration.
+            let messages = || {
+                config::init();
+                config::messages()
+            };
             // The server resolves custom theme names from the live config.
             if !matches!(words.as_slice(), ["theme", _]) && parse(&words).is_none() {
+                let m = messages();
                 return Err(io::Error::other(format!(
-                    "invalid arguments for {cmd}\n{HELP}"
+                    "{}: {cmd}\n{}",
+                    m.bad_args,
+                    m.help_text()
                 )));
             }
             let socket = env::var_os("APUS_SOCKET")
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| io::Error::other("run this command inside Apus"))?;
-            let id = env::var("APUS_PANE").map_err(io::Error::other)?;
-            let mut stream = UnixStream::connect(socket)?;
-            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-            write!(stream, "{id} {}", words.join(" "))?;
-            stream.shutdown(Shutdown::Write)?;
+                .ok_or_else(|| io::Error::other(messages().inside))?;
+            let id = env::var("APUS_PANE").map_err(|_| io::Error::other(messages().inside))?;
+            let socket_error = |err: io::Error| {
+                let m = messages();
+                io::Error::other(format!(
+                    "{}: {}",
+                    m.socket,
+                    m.io_error(err.kind(), err.raw_os_error())
+                ))
+            };
+            let mut stream = UnixStream::connect(socket).map_err(socket_error)?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .map_err(socket_error)?;
+            write!(stream, "{id} {}", words.join(" ")).map_err(socket_error)?;
+            stream.shutdown(Shutdown::Write).map_err(socket_error)?;
             let mut reply = String::new();
-            stream.take(4096).read_to_string(&mut reply)?;
+            stream
+                .take(4096)
+                .read_to_string(&mut reply)
+                .map_err(socket_error)?;
             if reply != "ok" {
                 return Err(io::Error::other(if reply.is_empty() {
-                    "no response from Apus".into()
+                    messages().no_reply.into()
                 } else {
                     reply
                 }));
@@ -167,7 +174,8 @@ fn receive(stream: &UnixStream, events: &Events) -> io::Result<String> {
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
     let mut msg = String::new();
     stream.take(129).read_to_string(&mut msg)?;
-    let invalid = || io::Error::other("invalid Apus request");
+    let m = config::messages();
+    let invalid = || io::Error::other(m.invalid);
     if msg.len() > 128 {
         return Err(invalid());
     }
@@ -183,15 +191,19 @@ fn receive(stream: &UnixStream, events: &Events) -> io::Result<String> {
     let id = id.parse().map_err(|_| invalid())?;
     let words = words.split(' ').collect::<Vec<_>>();
     let action = parse(&words).ok_or_else(|| match words.as_slice() {
-        ["theme", name] => io::Error::other(format!("unknown theme {name}")),
+        ["theme", name] => io::Error::other(format!("{}: {name}", m.unknown)),
         _ => invalid(),
     })?;
     let (reply, rx) = mpsc::channel();
     events
         .send_event(UserEvent::Control(Request { id, action, reply }))
-        .map_err(|_| io::Error::other("Apus closed"))?;
-    rx.recv_timeout(Duration::from_secs(5))
-        .map_err(io::Error::other)??;
+        .map_err(|_| io::Error::other(m.closed))?;
+    rx.recv_timeout(Duration::from_secs(5)).map_err(|e| {
+        io::Error::other(match e {
+            mpsc::RecvTimeoutError::Timeout => m.timeout,
+            mpsc::RecvTimeoutError::Disconnected => m.closed,
+        })
+    })??;
     Ok("ok".into())
 }
 
