@@ -25,6 +25,7 @@ pub struct Tab {
 pub struct Tabs {
     pub list: Vec<Tab>,
     pub active: usize,
+    pub hide_bar: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +50,8 @@ pub enum Place {
 pub struct Pane {
     pub id: Id,
     pub body: Rect,
+    /// Terminal grid inside the body. Hit testing still includes the padding.
+    pub content: Rect,
 }
 impl Pane {
     pub fn side(self, x: u32, y: u32) -> Side {
@@ -128,13 +131,29 @@ impl Tree {
             Self::Leaf(id) => {
                 let header = if headers { H } else { 0 };
                 if r.width >= 2 * W && r.height >= header + H {
+                    let body = Rect {
+                        y: r.y + header,
+                        height: r.height - header,
+                        ..r
+                    };
+                    let (dx, dy) = if headers {
+                        (
+                            W.min((body.width - 2 * W) / 2),
+                            6.min((body.height - H) / 2),
+                        )
+                    } else {
+                        (0, 0)
+                    };
+                    let content = Rect {
+                        x: body.x + dx,
+                        y: body.y + dy,
+                        width: body.width - 2 * dx,
+                        height: body.height - 2 * dy,
+                    };
                     out.push(Pane {
                         id: *id,
-                        body: Rect {
-                            y: r.y + header,
-                            height: r.height - header,
-                            ..r
-                        },
+                        body,
+                        content,
                     });
                 }
             }
@@ -176,18 +195,6 @@ impl Tree {
         }
     }
 }
-/// Keep a full cell of breathing room around the unsplit terminal.
-pub fn single_body(width: u32, height: u32) -> Rect {
-    let x = if width >= 4 * W { W } else { 0 };
-    let y = if height >= 2 * H + 2 * W { W } else { 0 };
-    Rect {
-        x,
-        y: H + y,
-        width: width - 2 * x,
-        height: height.saturating_sub(H + 2 * y),
-    }
-}
-
 impl Tab {
     pub fn single(id: Id) -> Self {
         Self {
@@ -200,6 +207,25 @@ impl Tab {
     }
 }
 impl Tabs {
+    fn bar_height(&self) -> u32 {
+        if self.hide_bar { 0 } else { H }
+    }
+    pub fn on_bar(&self, y: f64) -> bool {
+        (0.0..self.bar_height() as f64).contains(&y)
+    }
+    /// Keep a full cell of breathing room around the unsplit terminal.
+    pub fn single_body(&self, width: u32, height: u32) -> Rect {
+        let x = if width >= 4 * W { W } else { 0 };
+        let bar = self.bar_height();
+        let y = if height >= bar + H + 2 * W { W } else { 0 };
+        Rect {
+            x,
+            y: bar + y,
+            width: width - 2 * x,
+            height: height.saturating_sub(bar + 2 * y),
+        }
+    }
+
     pub fn index(&self, id: Id) -> Option<usize> {
         self.list.iter().position(|t| t.root.contains(id))
     }
@@ -211,23 +237,32 @@ impl Tabs {
         self.list[self.active].focus = id;
     }
     pub fn minimum(&self) -> (u32, u32) {
-        self.list.iter().fold((160, 4 * H), |(w, h), t| {
+        let bar = self.bar_height();
+        self.list.iter().fold((160, 3 * H + bar), |(w, h), t| {
             let (x, y) = t.root.minimum();
-            (w.max(x), h.max(y + H))
+            let inset = if t.split() { W } else { 0 };
+            (w.max(x + 2 * inset), h.max(y + bar + inset))
         })
     }
     pub fn panes(&self, width: u32, height: u32) -> Vec<Pane> {
+        let bar = self.bar_height();
         let mut panes = vec![];
         self.current().root.layout(
             if self.current().split() {
+                let (min_w, min_h) = self.current().root.minimum();
+                let inset = if width >= min_w + 2 * W && height >= min_h + bar + W {
+                    W
+                } else {
+                    0
+                };
                 Rect {
-                    x: 0,
-                    y: H,
-                    width,
-                    height: height.saturating_sub(H),
+                    x: inset,
+                    y: bar,
+                    width: width - 2 * inset,
+                    height: height.saturating_sub(bar + inset),
                 }
             } else {
-                single_body(width, height)
+                self.single_body(width, height)
             },
             false,
             &mut panes,
@@ -264,6 +299,43 @@ impl Tabs {
             }
         }
     }
+    // Use the same collapse, insertion and grid rounding as the actual drop.
+    pub fn preview_split(
+        &self,
+        source: &Tabs,
+        item: Item,
+        place: Place,
+        width: u32,
+        height: u32,
+    ) -> Option<Rect> {
+        let mut layout = self.clone();
+        let tab = if self.index(item.id()).is_some() {
+            layout.take(item)
+        } else {
+            source.clone().take(item)
+        };
+        let moved = tab.root.clone();
+        layout.put(tab, place);
+        layout
+            .panes(width, height)
+            .into_iter()
+            .filter(|p| moved.contains(p.id))
+            .map(|p| Rect {
+                y: p.body.y - H,
+                height: p.body.height + H,
+                ..p.body
+            })
+            .reduce(|a, b| {
+                let x = a.x.min(b.x);
+                let y = a.y.min(b.y);
+                Rect {
+                    x,
+                    y,
+                    width: (a.x + a.width).max(b.x + b.width) - x,
+                    height: (a.y + a.height).max(b.y + b.height) - y,
+                }
+            })
+    }
     pub fn relocate(&mut self, item: Item, mut place: Place) {
         let index = self.index(item.id()).unwrap();
         if let Place::Split(target, _) = place
@@ -293,10 +365,69 @@ mod tests {
         Tabs {
             list: (1..=n).map(Tab::single).collect(),
             active: n - 1,
+            hide_bar: false,
         }
     }
     fn visible(t: &Tabs) -> Vec<Id> {
         t.panes(1000, 682).iter().map(|p| p.id).collect()
+    }
+
+    #[test]
+    fn preview_matches_drop_after_collapsing_nested_panes() {
+        let mut original = tabs(3);
+        original.relocate(Item::Tab(1), Place::Split(3, Left));
+        original.relocate(Item::Tab(2), Place::Split(1, Top));
+        for side in [Left, Right, Top, Bottom] {
+            let place = Place::Split(3, side);
+            let item = Item::Pane(1);
+            let preview = original
+                .preview_split(&original, item, place, 1013, 697)
+                .unwrap();
+            let mut committed = original.clone();
+            committed.relocate(item, place);
+            let r = committed
+                .panes(1013, 697)
+                .into_iter()
+                .find(|p| p.id == 1)
+                .unwrap()
+                .body;
+            assert_eq!(
+                preview,
+                Rect {
+                    y: r.y - H,
+                    height: r.height + H,
+                    ..r
+                }
+            );
+        }
+        assert_eq!(visible(&original), [2, 1, 3]);
+    }
+
+    #[test]
+    fn cross_window_preview_encloses_entire_moved_group() {
+        let mut source = tabs(2);
+        source.relocate(Item::Tab(1), Place::Split(2, Top));
+        let mut target = Tabs::default();
+        target.put(Tab::single(3), Place::Bar(0));
+        let place = Place::Split(3, Right);
+        let preview = target
+            .preview_split(&source, Item::Tab(1), place, 1000, 682)
+            .unwrap();
+        assert_eq!(visible(&target), [3]);
+        assert_eq!(visible(&source), [1, 2]);
+        target.put(source.take(Item::Tab(1)), place);
+        let panes = target.panes(1000, 682);
+        let top = panes[1].body;
+        let bottom = panes[2].body;
+        assert_eq!(
+            preview,
+            Rect {
+                x: top.x,
+                y: top.y - H,
+                width: top.width,
+                height: bottom.y + bottom.height - top.y + H
+            }
+        );
     }
 
     #[test]
@@ -369,14 +500,20 @@ mod tests {
         t.relocate(Item::Tab(2), Place::Split(1, Right));
         t.relocate(Item::Tab(3), Place::Split(2, Bottom));
         let p = t.panes(993, 671);
+        for pane in &p {
+            assert_eq!(pane.content.x, pane.body.x + 10);
+            assert_eq!(pane.content.y, pane.body.y + 6);
+            assert_eq!(pane.content.width + 20, pane.body.width);
+            assert_eq!(pane.content.height + 12, pane.body.height);
+        }
         let r = p[2].body;
-        assert_eq!(r.x + r.width, 993);
-        assert_eq!(r.y + r.height, 671);
+        assert_eq!(r.x + r.width, 993 - W);
+        assert_eq!(r.y + r.height, 671 - W);
         assert_eq!(r.y, p[1].body.y + p[1].body.height + H);
-        assert_eq!(r.x, p[0].body.width + W);
+        assert_eq!(r.x, p[0].body.x + p[0].body.width + W);
         assert_eq!(p[2].side(r.x, r.y + r.height / 2), Left);
-        assert_eq!(p[2].side(992, r.y + r.height / 2), Right);
+        assert_eq!(p[2].side(r.x + r.width - 1, r.y + r.height / 2), Right);
         assert_eq!(p[2].side(r.x + r.width / 2, r.y), Top);
-        assert_eq!(p[2].side(r.x + r.width / 2, 670), Bottom);
+        assert_eq!(p[2].side(r.x + r.width / 2, r.y + r.height - 1), Bottom);
     }
 }

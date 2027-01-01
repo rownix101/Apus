@@ -306,6 +306,19 @@ where
                     }
                 }
 
+                // On a channel-only wakeup the Linux master is nonblocking. Try
+                // fresh input once before paying for reregister + poll + reset.
+                // Partial writes and backpressure use the normal writable path.
+                #[cfg(target_os = "linux")]
+                if events.is_empty() && !interest.writable && state.needs_write() {
+                    if let Err(err) = self.pty_write(&mut state) {
+                        if err.raw_os_error() != Some(libc::EIO) {
+                            error!("Error writing to PTY in event loop: {err}");
+                            break 'event_loop;
+                        }
+                    }
+                }
+
                 // Register write interest if necessary.
                 let needs_write = state.needs_write();
                 if needs_write != interest.writable {

@@ -1,0 +1,13 @@
+[colors]
+background = "#201d30"
+foreground = "#eee7ff"
+bar = "#161422"
+surface = "#39324f"
+muted = "#b5a9ce"
+accent = "#d4b1ff"
+ansi = [
+    "#15131f", "#ff859b", "#9be4b6", "#ffd495",
+    "#93baff", "#d9a3ff", "#86e1ed", "#e0d9ed",
+    "#877fa1", "#ffa2be", "#b5f4d3", "#ffe4b9",
+    "#b4cdff", "#eac1ff", "#bafaff", "#ffffff",
+]

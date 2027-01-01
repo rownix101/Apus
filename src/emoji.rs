@@ -22,7 +22,31 @@ pub fn decode(strike: RasterGlyphImage<'_>, width: u32, height: u32) -> Option<V
         return None;
     }
     let source = image::RgbaImage::from_raw(w, h, data)?;
-    Some(resample(source, width, height))
+    Some(fit_cell(source, width, height))
+}
+
+// Preserve the strike's aspect ratio while keeping the full tile stride
+// expected by the shader. Leave unused rows or columns transparent.
+fn fit_cell(source: image::RgbaImage, width: u32, height: u32) -> Vec<u32> {
+    let (w, h) = source.dimensions();
+    let scale = (width as f32 / w as f32).min(height as f32 / h as f32);
+    let fitted_w = ((w as f32 * scale).round() as u32).max(1);
+    let fitted_h = ((h as f32 * scale).round() as u32).max(1);
+    let pixels = resample(source, fitted_w, fitted_h);
+    if (fitted_w, fitted_h) == (width, height) {
+        return pixels;
+    }
+    let left = ((width - fitted_w) / 2) as usize;
+    let top = ((height - fitted_h) / 2) as usize;
+    let mut tile = vec![0; (width * height) as usize];
+    for (dst, src) in tile
+        .chunks_exact_mut(width as usize)
+        .skip(top)
+        .zip(pixels.chunks_exact(fitted_w as usize))
+    {
+        dst[left..left + src.len()].copy_from_slice(src);
+    }
+    tile
 }
 
 fn resample(source: image::RgbaImage, width: u32, height: u32) -> Vec<u32> {
@@ -173,4 +197,28 @@ fn transparent_rgb_does_not_tint_edges() {
     let [r, g, b, a] = pixels[5].to_le_bytes();
     assert!((120..=135).contains(&a));
     assert_eq!([r, g, b], [a, 0, 0]);
+}
+
+#[test]
+fn emoji_fit_is_centered_and_preserves_proportions() {
+    for (w, h, width, height, expected_w, expected_h) in [
+        (136, 128, 20, 22, 20, 19),
+        (136, 128, 48, 53, 48, 45),
+        (64, 64, 10, 22, 10, 10),
+        (32, 64, 20, 12, 6, 12),
+        (16, 16, 16, 16, 16, 16),
+    ] {
+        let source = image::RgbaImage::from_pixel(w, h, image::Rgba([255; 4]));
+        let tile = fit_cell(source, width, height);
+        assert_eq!(tile.len(), (width * height) as usize);
+        let left = (width - expected_w) / 2;
+        let top = (height - expected_h) / 2;
+        for (i, pixel) in tile.into_iter().enumerate() {
+            let x = i as u32 % width;
+            let y = i as u32 / width;
+            let inside =
+                (left..left + expected_w).contains(&x) && (top..top + expected_h).contains(&y);
+            assert_eq!(pixel, if inside { u32::MAX } else { 0 });
+        }
+    }
 }

@@ -1,10 +1,13 @@
 [package]
 name = "apus"
-version = "0.1.4"
+version = "0.2.0"
 edition = "2024"
+license = "GPL-3.0-only"
 
 [dependencies]
 winit = "0.30"
+wayland-client = { version = "0.31", features = ["system", "dlopen"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wgpu = { version = "29", default-features = false, features = ["std","vulkan","wgsl"] }
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
@@ -20,6 +23,11 @@ image = { version = "0.25", default-features = false }
 rustybuzz = "0.20"
 unicode-segmentation = "1"
 tempfile = "3"
+serde = { version = "1", features = ["derive"] }
+self_cell = "1"
+rustix = { version = "1", features = ["fs"] }
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+yeslogic-fontconfig-sys = { version = "6.0.2", features = ["dlopen"] }
 
 [[bench]]
 name = "render"

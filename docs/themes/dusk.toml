@@ -1,0 +1,22 @@
+# ~/.config/apus/themes/dusk.toml
+base = "iris"
+font = "monospace"
+cell_width = 11
+
+[colors]
+background = "#161421"
+foreground = "#e9e4f6"
+bar = "#100f19"
+surface = "#322944"
+muted = "#aca0be"
+accent = "#eab0ca"
+
+# 时间单位为毫秒。将 enabled 设为 false 可关闭全部动画。
+[motion]
+enabled = true
+cursor_ms = 50
+cursor_max_ms = 100
+scroll_ms = 100
+return_ms = 160
+page_ms = 90
+tab_ms = 120

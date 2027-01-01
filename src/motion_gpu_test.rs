@@ -25,12 +25,13 @@ fn cursor_and_page_pixels() {
         usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
         view_formats: &[],
     });
+    let labels = Renderer::new(&device, &queue, format, crate::Mode::Full);
     for mode in [
         crate::Mode::Full,
         crate::Mode::Direct,
         crate::Mode::Incremental,
     ] {
-        let mut renderer = Renderer::new(&device, &queue, format, mode);
+        let mut renderer = labels.for_pane(&queue, mode, Default::default());
 
         let read = device.create_buffer(&BufferDescriptor {
             label: None,
@@ -115,6 +116,94 @@ fn cursor_and_page_pixels() {
                     assert_eq!(red, end(x, y), "{mode:?} at {x},{y}");
                 }
             }
+        }
+
+        if mode == crate::Mode::Incremental {
+            let mut draw = |bytes: &[u8]| {
+                input.advance(&mut pane, bytes);
+                renderer.capture(&mut pane, &mut Motion::default(), start);
+                renderer.prepare();
+                let mut encoder = device.create_command_encoder(&Default::default());
+                let stats = renderer.encode_area(
+                    &mut encoder,
+                    &texture,
+                    crate::Rect {
+                        x: 10,
+                        y: 11,
+                        width: 30,
+                        height: 22,
+                    },
+                );
+                (stats, pixels(encoder))
+            };
+            let (stats, solid) = draw(b"\x1b[?25l\x1b[48;2;90;0;0m\x1b[2J");
+            assert_eq!(stats.grid_bytes, 0);
+            assert_eq!([solid(10, 11), solid(39, 32)], [90, 90]);
+            assert_eq!(solid(40, 32), pane_pixels(40, 32));
+            // A partial edit must also restore the untouched cells of the skipped grid.
+            let (stats, edited) = draw(b"\x1b[48;2;0;0;0m ");
+            assert!(stats.grid_bytes > 0);
+            assert_eq!([edited(15, 15), edited(35, 15)], [0, 90]);
+            let (stats, visible) = draw(b"\x1b[?25h\x1b[2J");
+            assert!(stats.grid_bytes > 0);
+            assert!(visible(20, 11) > 180);
+        }
+
+        if mode == crate::Mode::Full {
+            use crate::{Decoration, Rect};
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let words = [10, 20, 30, 40, 50, 60].map(|red| [32, 0, red << 16, 0]);
+            renderer.encode_labels(&mut encoder, &texture, 6, &[0], &words);
+            let bounds = Rect {
+                x: 0,
+                y: 0,
+                width: 20,
+                height: 22,
+            };
+            renderer.decorate(
+                &mut encoder,
+                &texture,
+                &[
+                    Decoration::Tab {
+                        bounds,
+                        source_x: 40,
+                    },
+                    Decoration::Tab {
+                        bounds: Rect { x: 40, ..bounds },
+                        source_x: 0,
+                    },
+                    Decoration::Tint(Rect { x: 20, ..bounds }, 0xff0000),
+                    Decoration::Fill(
+                        Rect {
+                            y: 20,
+                            height: 2,
+                            ..bounds
+                        },
+                        0xab0000,
+                    ),
+                ],
+            );
+            let moved = pixels(encoder);
+            assert_eq!(
+                [moved(0, 0), moved(10, 0), moved(40, 0), moved(50, 0)],
+                [50, 60, 10, 20]
+            );
+            assert_eq!(moved(10, 20), 0xab);
+            // Translucent overlay blends with each underlying cell.
+            assert!(moved(20, 0).abs_diff(66) <= 1);
+            assert!(moved(30, 0).abs_diff(74) <= 1);
+
+            // Reuse the same grid at a new position, then change its palette.
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.encode_labels(&mut encoder, &texture, 6, &[1], &words);
+            let shifted = pixels(encoder);
+            assert_eq!([shifted(0, 0), shifted(0, 22)], [0, 10]);
+            let mut words = words;
+            words[0][2] = 0x9a0000;
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.encode_labels_on(&mut encoder, &texture, 6, &[1], &words, 0x550000);
+            let changed = pixels(encoder);
+            assert_eq!([changed(0, 0), changed(0, 22)], [0x55, 0x9a]);
         }
     }
 }

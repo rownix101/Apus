@@ -131,6 +131,12 @@ pub struct CellExtra {
     hyperlink: Option<Hyperlink>,
 }
 
+impl CellExtra {
+    pub(super) fn from_suffix(suffix: &str) -> Arc<Self> {
+        Arc::new(Self { zerowidth: suffix.chars().collect(), ..Default::default() })
+    }
+}
+
 /// Content and attributes of a single cell in the terminal grid.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -253,6 +259,10 @@ impl Cell {
 }
 
 impl GridCell for Cell {
+    fn blank_row(columns: usize) -> grid::Row<Self> {
+        super::row_pool::take(columns)
+    }
+
     #[inline]
     fn is_empty(&self) -> bool {
         (self.c == ' ' || self.c == '\t')

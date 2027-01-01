@@ -6,8 +6,10 @@ release: 1
 maintainer: rownix101 <218974698+rownix101@users.noreply.github.com>
 description: Linux terminal emulator built with Rust and wgpu
 homepage: https://github.com/rownix101/Apus
-license: All rights reserved
+license: GPL-3.0-only
 contents:
+  - src: LICENSE
+    dst: /usr/share/licenses/apus/LICENSE
   - src: target/package/apus
     dst: /usr/bin/apus
     file_info:
@@ -16,6 +18,10 @@ contents:
     dst: /usr/share/licenses/apus/alacritty_terminal/LICENSE-APACHE
   - src: vendor/alacritty_terminal/APUS.md
     dst: /usr/share/licenses/apus/alacritty_terminal/APUS.md
+  - src: vendor/vte/LICENSE-MIT
+    dst: /usr/share/licenses/apus/vte/LICENSE-MIT
+  - src: vendor/vte/LICENSE-simdutf8-MIT
+    dst: /usr/share/licenses/apus/simdutf8/LICENSE-MIT
   - src: icons/apus.desktop
     dst: /usr/share/applications/apus.desktop
   - src: icons/apus.svg

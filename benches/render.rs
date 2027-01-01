@@ -1,6 +1,6 @@
 //! Offscreen replay with an optional per-frame GPU wait. stdout is CSV, diagnostics go to stderr.
 use alacritty_terminal::{Term, event::VoidListener, term::test::TermSize, vte::ansi::Processor};
-use apus::{CELL_HEIGHT, CELL_WIDTH, FrameStats, Mode, Renderer, motion::Motion};
+use apus::{FrameStats, Mode, Renderer, config, motion::Motion};
 use std::{
     collections::VecDeque,
     env,
@@ -40,8 +40,9 @@ struct Workload {
 
 impl Workload {
     fn new(case: &str, width: u32, height: u32, count: usize) -> Self {
-        let columns = (width / CELL_WIDTH) as usize;
-        let rows = (height / CELL_HEIGHT) as usize;
+        let cell = config::active().cell;
+        let columns = (width / cell.width()) as usize;
+        let rows = (height / cell.height()) as usize;
         assert!(columns >= 32 && rows >= 4);
         let mut seed = String::new();
         for i in 0..rows * 2 {
@@ -297,11 +298,12 @@ fn replay(
     let threaded = matches!(label, "threaded" | "auto" | "legacy" | "reuse" | "ring");
     let mut deferred = None;
     let mut pipeline = threaded.then(|| apus::Pipeline::new(queue.clone()).unwrap());
+    let theme = config::active();
     let mut renderer = match label {
         "legacy" => Renderer::with_upload(device, queue, FORMAT, mode, apus::UploadMode::Legacy),
         "reuse" => Renderer::with_upload(device, queue, FORMAT, mode, apus::UploadMode::Reuse),
         "ring" => Renderer::with_upload(device, queue, FORMAT, mode, apus::UploadMode::Ring),
-        _ => Renderer::new(device, queue, FORMAT, mode),
+        _ => Renderer::with_cell(device, queue, FORMAT, mode, theme.cell),
     };
     let mut term = Term::new(
         Default::default(),
@@ -309,7 +311,8 @@ fn replay(
         VoidListener,
     );
     let mut parser: Processor = Default::default();
-    let mut motion = Motion::default();
+    let mut motion = Motion::with_cell(theme.cell);
+    motion.set_theme(&theme);
     parser.advance(&mut term, work.seed.as_bytes());
     let mut samples = Vec::with_capacity(work.frames.len() - WARMUP);
     let mut pending = VecDeque::with_capacity(in_flight);
@@ -352,6 +355,7 @@ fn replay(
             motion.pan(&mut term, if i % 80 < 40 { 2. } else { -2. }, now);
         }
         let a = Instant::now();
+        motion.set_theme(&theme);
         renderer.capture(&mut term, &mut motion, now);
         let b = Instant::now();
         renderer.prepare();
@@ -427,6 +431,24 @@ fn main() {
     if !env::args().any(|arg| arg == "--bench") {
         return;
     }
+    let themes = env::var("APUS_BENCH_THEMES").ok().map(|names| {
+        config::init();
+        let cfg = config::get();
+        let themes: Vec<_> = names
+            .split(',')
+            .map(|name| {
+                cfg.find(name.trim())
+                    .unwrap_or_else(|| panic!("unknown theme {name}"))
+                    .clone()
+            })
+            .collect();
+        assert!(
+            themes.iter().all(|t| t.cell == themes[0].cell),
+            "compare themes of the same cell size"
+        );
+        config::activate(themes[0].clone());
+        themes
+    });
     let in_flight = var("APUS_IN_FLIGHT", 1);
     let frames = var("APUS_FRAMES", 128);
     let rounds = var("APUS_ROUNDS", 3);
@@ -482,6 +504,24 @@ fn main() {
             );
             let work = Workload::new(case, width, height, frames + WARMUP);
             for round in 1..=rounds {
+                // Rotate theme order like renderer order to balance warm-cache effects.
+                if let Some(themes) = &themes {
+                    for i in 0..themes.len() {
+                        let theme = &themes[(round - 1 + i) % themes.len()];
+                        config::activate(theme.clone());
+                        replay(
+                            &device,
+                            &queue,
+                            &texture,
+                            &work,
+                            clock.as_ref(),
+                            (Mode::Incremental, "incremental"),
+                            in_flight,
+                        )
+                        .report((width, height), case, &theme.name, round);
+                    }
+                    continue;
+                }
                 let mut modes = vec![
                     ("full", Mode::Full),
                     ("direct", Mode::Direct),

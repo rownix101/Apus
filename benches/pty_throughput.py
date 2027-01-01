@@ -16,6 +16,11 @@ CASES = {
     "unicode": ("GPU 终端日志 任务完成 ✓ " * 3 + "\r\n").encode(),
     "csi": b"\r\x1b[2K\x1b[1;34mstatus\x1b[0m \x1b[38;2;0;190;120mOK\x1b[0m\x1b[3C42%",
 }
+UNICODE_CASES = {
+    "cjk_wrap": ("终端持续输出日志任务完成" * 9).encode(),
+    "multilingual": ("Καλημέρα Привет café こんにちは 안녕하세요 " * 2 + "\r\n").encode(),
+    "emoji": ("👩‍💻 👍🏽 🇨🇳 ❤️ 1️⃣ " * 3 + "\r\n").encode(),
+}
 MIB = 1024 * 1024
 
 
@@ -43,17 +48,18 @@ def barrier():
 def benchmark(args):
     cols, rows = os.get_terminal_size(1)
     result = []
+    units = UNICODE_CASES if args.unicode_detail else CASES
     payloads = {
-        case: unit * (MIB * args.mib // len(unit)) for case, unit in CASES.items()
+        case: unit * (MIB * args.mib // len(unit)) for case, unit in units.items()
     }
     old = termios.tcgetattr(0)
     try:
         tty.setraw(0)
         write(b"\x1b[?1049h\x1b[?25l")
-        for case, unit in CASES.items():
+        for case, unit in units.items():
             write(unit * (MIB // 4 // len(unit)))
             barrier()
-        cases = list(CASES)
+        cases = list(units)
         for n in range(1, args.rounds + 1):
             for case in cases:
                 payload = payloads[case]
@@ -82,6 +88,8 @@ if __name__ == "__main__":
     parser.add_argument("--mib", type=int, default=8)
     parser.add_argument("--label", default="apus")
     parser.add_argument("--output", help="write CSV here instead of printing it")
+    parser.add_argument("--unicode-detail", action="store_true",
+                        help="measure continuous CJK, multilingual lines and emoji separately")
     args = parser.parse_args()
     if not os.isatty(0) or not os.isatty(1) or min(args.rounds, args.mib) < 1:
         parser.error("Run inside a terminal with positive --rounds and --mib")

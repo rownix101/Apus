@@ -1,7 +1,11 @@
 mod bar;
 mod command;
 mod control;
-use apus::theme::{THEMES, Theme};
+mod native_tabs;
+mod reload;
+mod tab_motion;
+mod wayland_drag;
+use apus::{config, theme::Theme};
 use command::Command;
 mod keyboard;
 mod layout;
@@ -22,13 +26,13 @@ use alacritty_terminal::{
     event_loop::{EventLoopSender, Msg},
     grid::{Dimensions, Scroll},
     index::{Column, Line, Point as GridPoint, Side},
-    selection::{Selection, SelectionType},
+    selection::Selection,
     sync::FairMutex,
     term::TermMode,
     tty,
 };
 use std::sync::{
-    Arc,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicUsize, Ordering},
 };
 use winit::{
@@ -43,6 +47,7 @@ use winit::{
 
 type Point = PhysicalPosition<f64>;
 enum UserEvent {
+    Reload(Arc<config::Config>),
     Terminal(Id, Event),
     Control(control::Request),
 }
@@ -79,23 +84,45 @@ impl Dimensions for Size {
     }
 }
 
+// The terminal is created before its PTY channel. Connect the two before
+// starting the reader so protocol replies never need a window event.
+struct Replies {
+    tx: OnceLock<EventLoopSender>,
+    size: Mutex<WindowSize>,
+}
+
 #[derive(Clone)]
 struct Proxy {
+    replies: Arc<Replies>,
     id: Id,
     events: Events,
     wakeups: Arc<AtomicUsize>,
 }
 impl EventListener for Proxy {
     fn send_event(&self, event: Event) {
-        // One queued redraw covers the whole burst. Protocol replies, title
-        // changes and exit notifications always pass through immediately.
+        if let Some(tx) = self.replies.tx.get() {
+            match event {
+                Event::PtyWrite(text) => return send_input(tx, text),
+                Event::TextAreaSizeRequest(format) => {
+                    let size = *self.replies.size.lock().unwrap();
+                    return send_input(tx, format(size));
+                }
+                _ => {}
+            }
+        }
+        // One queued redraw covers the whole burst.
         if matches!(event, Event::Wakeup) && self.wakeups.fetch_add(1, Ordering::Relaxed) != 0 {
             return;
         }
         let _ = self.events.send_event(UserEvent::Terminal(self.id, event));
     }
 }
+fn send_input(tx: &EventLoopSender, text: String) {
+    let _ = tx.send(Msg::Input(text.into_bytes().into()));
+}
+
 struct Session {
+    replies: Arc<Replies>,
     _hooks: Option<tempfile::TempDir>,
     window: Arc<Window>,
     title: String,
@@ -109,7 +136,7 @@ struct Session {
 }
 impl Session {
     fn write(&self, s: String) {
-        let _ = self.tx.send(Msg::Input(s.into_bytes().into()));
+        send_input(&self.tx, s);
     }
     fn scroll(&mut self, s: Scroll) {
         let mut term = self.term.lock();
@@ -159,8 +186,8 @@ impl Session {
                 } else {
                     Side::Left
                 };
-                if start {
-                    term.selection = Some(Selection::new(SelectionType::Simple, point, side));
+                if let Some(kind) = start {
+                    term.selection = Some(Selection::new(kind, point, side));
                 } else if let Some(selection) = &mut term.selection {
                     selection.update(point, side);
                 }
@@ -191,20 +218,37 @@ impl Session {
                 _ => {}
             }
         }
-        let app = self.term.lock().mode().contains(TermMode::APP_CURSOR);
-        let Some(text) = keyboard::encode(key, event.text.as_deref(), self.mods, app) else {
+        let mut term = self.term.lock();
+        let app = term.mode().contains(TermMode::APP_CURSOR);
+        let Some(text) = keyboard::encode(
+            event.logical_key.as_ref(),
+            event.text.as_deref(),
+            self.mods,
+            app,
+        ) else {
             return;
         };
+        let now = Instant::now();
+        let typing = matches!(
+            key,
+            Key::Character(_) | Key::Named(Space | Backspace | Delete | Enter | Tab)
+        );
+        self.motion.keyboard_input(typing, now);
+        let redraw = !self.motion.at_bottom(&term);
         if matches!(
-            event.logical_key.as_ref(),
+            key,
             Key::Named(Home | End | PageUp | PageDown | ArrowLeft | ArrowRight)
         ) {
-            self.motion.navigate(&mut self.term.lock(), Instant::now());
-            self.window.request_redraw();
-        } else {
-            self.scroll(Scroll::Bottom);
+            self.motion.navigate(&mut term, now);
+        } else if redraw {
+            self.motion.scroll(&mut term, Scroll::Bottom, now);
         }
+        drop(term);
         self.write(text);
+        // At the live edge wait for the PTY response before drawing.
+        if redraw {
+            self.window.request_redraw();
+        }
     }
     fn new(
         window: Arc<Window>,
@@ -236,6 +280,13 @@ impl Session {
         };
         let term = Arc::new(FairMutex::new(Term::new(config, &size, proxy.clone())));
         let mut options = tty::Options::default();
+        options
+            .env
+            .insert("TERM_PROGRAM".into(), env!("CARGO_PKG_NAME").into());
+        options.env.insert(
+            "TERM_PROGRAM_VERSION".into(),
+            env!("CARGO_PKG_VERSION").into(),
+        );
         options.env.insert("TERM".into(), "xterm-256color".into());
         options.env.insert("COLORTERM".into(), "truecolor".into());
         options.env.insert("APUS_PANE".into(), proxy.id.to_string());
@@ -274,6 +325,11 @@ impl Session {
             false,
         )?;
         let tx = io.channel();
+        proxy
+            .replies
+            .tx
+            .set(tx.clone())
+            .unwrap_or_else(|_| unreachable!());
         io.spawn();
         window.request_redraw();
         Ok(Self {
@@ -282,6 +338,7 @@ impl Session {
             term,
             tx,
             size,
+            replies: proxy.replies,
             wakeups: proxy.wakeups,
             title: String::new(),
             pointer: Default::default(),
@@ -295,7 +352,9 @@ impl Session {
         }
         self.size = size;
         self.motion = motion::Motion::with_cell(size.2);
-        self.term.lock().resize(size);
+        let mut term = self.term.lock();
+        term.resize(size);
+        *self.replies.size.lock().unwrap() = size.pty();
         let _ = self.tx.send(Msg::Resize(size.pty()));
     }
 }
@@ -308,62 +367,86 @@ struct Frame {
     cell: CellSize,
     zoom_delta: f64,
     command: Option<Command>,
+    error_dismissed: bool,
     window: Arc<Window>,
     gpu: Option<window::Gpu>,
     retry_after: Option<Instant>,
     tabs: Tabs,
+    tab_motion: tab_motion::TabMotion,
     size: PhysicalSize<u32>,
     panes: Vec<Pane>,
     mods: ModifiersState,
     cursor: Point,
     capture: Option<Id>,
     hint: Option<Place>,
+    split_preview: Option<apus::Rect>,
 }
 impl Frame {
     fn new(
         el: &ActiveEventLoop,
         pos: Option<PhysicalPosition<i32>>,
     ) -> Result<Self, winit::error::OsError> {
+        Self::create(el, pos, PhysicalSize::new(1020, 702), true)
+    }
+    fn create(
+        el: &ActiveEventLoop,
+        pos: Option<PhysicalPosition<i32>>,
+        size: PhysicalSize<u32>,
+        decorated: bool,
+    ) -> Result<Self, winit::error::OsError> {
         let icon = Icon::from_rgba(include_bytes!("../icons/apus-64.rgba").to_vec(), 64, 64)
             .expect("invalid embedded Apus icon");
         let mut attrs = Window::default_attributes()
+            .with_decorations(decorated)
+            .with_override_redirect(!decorated)
             .with_title("Apus")
             .with_name("apus", "apus")
             .with_window_icon(Some(icon))
-            .with_inner_size(PhysicalSize::new(1020, 702));
+            .with_inner_size(size);
         if let Some(p) = pos {
             attrs = attrs.with_position(p)
         }
         let window = Arc::new(el.create_window(attrs)?);
         window.set_ime_allowed(true);
-        let gpu =
-            pollster::block_on(window::Gpu::new(window.clone())).expect("Vulkan device required");
+        // Attach a dragged toplevel before its first presentation. Defer
+        // Vulkan setup to draw() so it doesn't stall the compositor grab.
+        let gpu = decorated.then(|| {
+            pollster::block_on(window::Gpu::new(window.clone())).expect("Vulkan device required")
+        });
         Ok(Self {
-            cell: Default::default(),
+            cell: config::active().cell,
             zoom_delta: 0.,
             command: None,
-            size: gpu.size(),
+            error_dismissed: false,
+            size: gpu
+                .as_ref()
+                .map_or_else(|| window.inner_size(), window::Gpu::size),
             window,
-            gpu: Some(gpu),
+            gpu,
             retry_after: None,
-            tabs: Default::default(),
+            tabs: Tabs {
+                hide_bar: !config::get().show_tabs,
+                ..Default::default()
+            },
+            tab_motion: Default::default(),
             panes: vec![],
             mods: Default::default(),
             cursor: Default::default(),
             capture: None,
             hint: None,
+            split_preview: None,
         })
     }
     fn bar(&self) -> Bar {
         Bar::new(&self.tabs, self.size.width)
     }
     fn close_target(&self, p: Point) -> Option<Id> {
-        if p.x < 0. || p.y < 0. || p.y >= CELL_HEIGHT as f64 {
+        if p.x < 0. || !self.tabs.on_bar(p.y) {
             return None;
         }
-        self.bar()
-            .close_hit(p.x as u32)
-            .map(|i| self.tabs.list[i].focus)
+        let bar = self.bar();
+        let (i, local) = self.tab_motion.hit(&bar, p.x as u32)?;
+        bar.close_hit(local).map(|_| self.tabs.list[i].focus)
     }
     fn pane(&self, p: Point) -> Option<Pane> {
         self.panes.iter().copied().find(|pane| {
@@ -380,7 +463,7 @@ impl Frame {
         })
     }
     fn place(&self, p: Point) -> Option<Place> {
-        if p.y < CELL_HEIGHT as f64 {
+        if self.tabs.on_bar(p.y) {
             return Some(Place::Bar(self.bar().insertion(p.x as u32)));
         }
         let pane = self.pane(p)?;
@@ -389,7 +472,7 @@ impl Frame {
     }
     fn zoom(&mut self, steps: i32, sessions: &mut HashMap<Id, Session>) {
         let cell = if steps == 0 {
-            CellSize::default()
+            config::active().cell
         } else {
             self.cell.zoom(steps)
         };
@@ -410,7 +493,7 @@ impl Frame {
             }
         }
         for pane in &self.panes {
-            let r = pane.body;
+            let r = pane.content;
             sessions
                 .get_mut(&pane.id)
                 .unwrap()
@@ -429,7 +512,7 @@ impl Frame {
         self.window
             .set_title(if title.is_empty() { "Apus" } else { title });
     }
-    fn draw(&mut self, sessions: &mut HashMap<Id, Session>, current: &'static Theme) {
+    fn draw(&mut self, sessions: &mut HashMap<Id, Session>, current: &Theme) {
         if self.gpu.as_ref().is_none_or(window::Gpu::lost) {
             if self.retry_after.is_some_and(|t| Instant::now() < t) {
                 return;
@@ -458,14 +541,20 @@ impl Frame {
                 }
             }
         }
-        let theme = self.command.as_ref().map_or(current, |c| c.selected);
-        let labels = Labels::build(
+        let theme = self.command.as_ref().map_or(current, |c| &c.selected);
+        let menu = self.command.as_ref().map(|cmd| (cmd, config::get()));
+        let mut labels = Labels::build(
             &self.tabs,
             self.size.width,
             &self.panes,
-            self.hint,
+            if self.tab_motion.drag.is_some() && matches!(self.hint, Some(Place::Bar(_))) {
+                None
+            } else {
+                self.hint
+            },
             theme,
-            self.command.as_ref(),
+            menu.as_ref()
+                .map(|(cmd, cfg)| (*cmd, cmd.visible(&cfg.themes, self.size.height))),
             |id| {
                 let t = &sessions[&id].title;
                 if t.is_empty() {
@@ -475,6 +564,18 @@ impl Frame {
                 }
             },
         );
+        if !self.error_dismissed && self.command.is_none() {
+            labels.config_error(&config::get().errors);
+        }
+        labels.split_preview = self.split_preview;
+        let bar = self.bar();
+        if !self.tabs.hide_bar
+            && self
+                .tab_motion
+                .draw(&self.tabs, &bar, self.hint, &mut labels, Instant::now())
+        {
+            self.window.request_redraw();
+        }
         self.gpu
             .as_mut()
             .unwrap()
@@ -491,7 +592,7 @@ impl Frame {
             self.pane(p).filter(|pane| p.y >= pane.body.y as f64)
         };
         let Some(pane) = pane else { return };
-        let r = pane.body;
+        let r = pane.content;
         let local = Point::new(p.x - r.x as f64, p.y - r.y as f64);
         let down = match &mut event {
             WindowEvent::CursorMoved { position, .. } => {
@@ -533,6 +634,7 @@ struct Drag {
     source: WindowId,
     item: Item,
     start: Point,
+    grab_x: f64,
     moved: bool,
     close_button: bool,
 }
@@ -546,12 +648,13 @@ struct App {
     control: Option<tempfile::TempDir>,
     // X11 requires the clipboard owner to stay alive after copying.
     clipboard: Option<arboard::Clipboard>,
-    theme: &'static Theme,
     events: Events,
     next: Id,
     frames: HashMap<WindowId, Frame>,
     sessions: HashMap<Id, Session>,
     drag: Option<Drag>,
+    dnd: Option<wayland_drag::Dnd>,
+    floating: Option<native_tabs::Floating>,
     order: Vec<WindowId>,
 }
 impl App {
@@ -573,13 +676,17 @@ impl App {
         let f = self.frames.get_mut(&wid).unwrap();
         let id = self.next;
         self.next += 1;
+        let body = f.tabs.single_body(f.size.width, f.size.height);
+        let size = Size::from(PhysicalSize::new(body.width, body.height), f.cell);
         let proxy = Proxy {
             id,
+            replies: Arc::new(Replies {
+                tx: OnceLock::new(),
+                size: Mutex::new(size.pty()),
+            }),
             events: self.events.clone(),
             wakeups: Default::default(),
         };
-        let body = single_body(f.size.width, f.size.height);
-        let size = Size::from(PhysicalSize::new(body.width, body.height), f.cell);
         let session = Session::new(
             f.window.clone(),
             proxy,
@@ -593,6 +700,7 @@ impl App {
         Ok(())
     }
     fn control(&mut self, id: Id, action: control::Action) -> std::io::Result<()> {
+        self.cancel();
         let wid = self
             .sessions
             .get(&id)
@@ -602,7 +710,6 @@ impl App {
         match action {
             control::Action::Theme(theme) => self.set_theme(wid, theme),
             control::Action::Tab | control::Action::Split(_) => {
-                self.cancel();
                 let place = if let control::Action::Split(side) = action {
                     Place::Split(id, side)
                 } else {
@@ -634,7 +741,7 @@ impl App {
         self.sessions.retain(|id, _| !removed.root.contains(*id));
         self.refresh(el, wid);
     }
-    fn destination(&self, d: Drag, p: Point) -> Destination {
+    fn destination(&mut self, d: Drag, p: Point) -> Destination {
         let source = &self.frames[&d.source];
         let global = source
             .window
@@ -642,6 +749,9 @@ impl App {
             .ok()
             .map(|o| PhysicalPosition::new(o.x + p.x as i32, o.y + p.y as i32));
         for &wid in self.order.iter().rev() {
+            if self.floating.as_ref().is_some_and(|t| t.window == wid) {
+                continue;
+            }
             let f = &self.frames[&wid];
             let local = if wid == d.source {
                 p
@@ -657,21 +767,56 @@ impl App {
             {
                 continue;
             }
-            let Some(place) = f.place(local) else {
-                return Destination::Cancel;
-            };
-            if let Place::Split(id, _) = place
-                && (id == d.item.id()
-                    || matches!(d.item, Item::Tab(_))
-                        && source.tabs.index(id) == source.tabs.index(d.item.id()))
-            {
-                return Destination::Cancel;
-            }
-            return Destination::Inside(wid, place);
+            self.restore(d);
+            return self.local_destination(d, wid, local);
         }
-        Destination::Outside(global)
+        Destination::Outside(global.map(|p| {
+            PhysicalPosition::new(
+                p.x - d.grab_x.round() as i32,
+                p.y - d.grab_y().round() as i32,
+            )
+        }))
+    }
+    fn local_destination(&self, d: Drag, wid: WindowId, local: Point) -> Destination {
+        let source = &self.frames[&d.source];
+        let f = &self.frames[&wid];
+        if wid == d.source
+            && f.tabs.on_bar(local.y)
+            && let Item::Tab(id) = d.item
+            && let Some(from) = f.tabs.index(id)
+        {
+            return Destination::Inside(wid, f.bar().reorder(from, local.x - d.grab_x));
+        }
+        let Some(place) = f.place(local) else {
+            return Destination::Cancel;
+        };
+        if let Place::Split(id, _) = place
+            && (id == d.item.id()
+                || matches!(d.item, Item::Tab(_))
+                    && source.tabs.index(id) == source.tabs.index(d.item.id()))
+        {
+            return Destination::Cancel;
+        }
+        Destination::Inside(wid, place)
     }
     fn preview(&mut self, dest: Destination) {
+        let bounds = if let Destination::Inside(wid, place @ Place::Split(..)) = dest
+            && let Some(d) = self.drag
+        {
+            let f = &self.frames[&wid];
+            if f.hint == Some(place) {
+                return;
+            }
+            f.tabs.preview_split(
+                &self.frames[&d.source].tabs,
+                d.item,
+                place,
+                f.size.width,
+                f.size.height,
+            )
+        } else {
+            None
+        };
         for (&wid, f) in &mut self.frames {
             let hint = match dest {
                 Destination::Inside(w, place) if w == wid => Some(place),
@@ -679,13 +824,16 @@ impl App {
             };
             if f.hint != hint {
                 f.hint = hint;
+                f.split_preview = hint.and(bounds);
                 f.window.request_redraw()
             }
         }
     }
     fn cancel(&mut self) {
         if let Some(d) = self.drag.take() {
-            if let Some(f) = self.frames.get(&d.source) {
+            self.restore(d);
+            if let Some(f) = self.frames.get_mut(&d.source) {
+                f.tab_motion.drag = None;
                 f.window.set_cursor(CursorIcon::Default)
             }
             self.preview(Destination::Cancel);
@@ -696,13 +844,15 @@ impl App {
             Destination::Cancel => return,
             Destination::Inside(w, p) => (w, p),
             Destination::Outside(pos) => {
-                let f = match Frame::new(el, pos) {
+                let src = &self.frames[&d.source];
+                let mut f = match Frame::create(el, pos, src.size, true) {
                     Ok(f) => f,
                     Err(e) => {
                         eprintln!("Cannot create window: {e}");
                         return;
                     }
                 };
+                f.cell = src.cell;
                 (self.add(f), Place::Bar(0))
             }
         };
@@ -723,26 +873,32 @@ impl App {
             return false;
         }
         let p = f.cursor;
-        let item = if p.y < CELL_HEIGHT as f64 {
+        let grab_x;
+        let item = if f.tabs.on_bar(p.y) {
             let bar = f.bar();
             let x = p.x as u32;
             if x >= bar.plus() * CELL_WIDTH {
                 if x < (bar.plus() + 3) * CELL_WIDTH {
                     self.new_tab(wid)
                 } else if bar
-                    .shortcut(f.size.width)
-                    .is_some_and(|start| x / CELL_WIDTH >= start - 2)
+                    .shortcut(f.size.width, &config::active())
+                    .is_some_and(|start| x / CELL_WIDTH >= start)
                 {
                     let f = self.frames.get_mut(&wid).unwrap();
-                    f.command = Some(Command::new(self.theme));
+                    f.command = Some(Command::new((*config::active()).clone()));
                     f.window.request_redraw();
                 }
                 return true;
             }
-            Item::Tab(f.tabs.list[bar.hit(x)].focus)
+            let Some((i, local)) = f.tab_motion.hit(&bar, x) else {
+                return true;
+            };
+            grab_x = local as f64;
+            Item::Tab(f.tabs.list[i].focus)
         } else if let Some(pane) = f.pane(p)
             && p.y < (pane.body.y as f64)
         {
+            grab_x = (p.x - pane.body.x as f64).clamp(0., (22 * CELL_WIDTH) as f64);
             Item::Pane(pane.id)
         } else {
             return false;
@@ -751,6 +907,7 @@ impl App {
             source: wid,
             item,
             start: p,
+            grab_x,
             moved: false,
             close_button: f.close_target(p).is_some(),
         });
@@ -773,18 +930,55 @@ impl App {
             f.sync(&mut self.sessions);
         }
     }
-    fn apply_theme(&mut self, wid: WindowId, theme: &'static Theme) {
+    fn reload(&mut self, next: Arc<config::Config>) {
+        let theme = next.reloaded_theme_with(&config::get(), &config::active(), command::saved);
+        self.update_appearance(next, theme);
+    }
+
+    fn update_appearance(&mut self, next: Arc<config::Config>, theme: Theme) {
+        let old = config::get();
+        let current = config::active();
+        let geometry = theme.cell != current.cell || next.show_tabs != old.show_tabs;
+        if geometry {
+            self.cancel();
+        }
+        config::install(next.clone());
+        config::activate(theme);
+        let active = config::active();
+        for f in self.frames.values_mut() {
+            if old.errors != next.errors {
+                f.error_dismissed = false;
+            }
+            if let Some(cmd) = &mut f.command {
+                cmd.selected = next.find(&cmd.selected.name).unwrap_or(&active).clone();
+            }
+            if active.font != current.font
+                && let Some(gpu) = &mut f.gpu
+            {
+                gpu.reload_fonts();
+            }
+            if active.cell != current.cell {
+                f.cell = active.cell;
+                f.zoom_delta = 0.;
+            }
+            if geometry {
+                f.tabs.hide_bar = !next.show_tabs;
+                f.sync(&mut self.sessions);
+            } else {
+                f.window.request_redraw();
+            }
+        }
+    }
+
+    fn apply_theme(&mut self, wid: WindowId, theme: Theme) {
         if let Err(err) = self.set_theme(wid, theme) {
             eprintln!("Apus: {err}");
         }
     }
-    fn set_theme(&mut self, wid: WindowId, theme: &'static Theme) -> std::io::Result<()> {
+    fn set_theme(&mut self, wid: WindowId, theme: Theme) -> std::io::Result<()> {
         self.frames.get_mut(&wid).unwrap().command = None;
-        self.theme = theme;
-        for f in self.frames.values() {
-            f.window.request_redraw();
-        }
-        command::save(theme).map_err(|e| {
+        self.update_appearance(config::get(), theme);
+        command::save(&config::active()).map_err(|e| {
             std::io::Error::other(format!("theme applied but could not be saved: {e}"))
         })
     }
@@ -797,7 +991,10 @@ impl App {
             && event.physical_key == PhysicalKey::Code(KeyCode::KeyP)
         {
             if !event.repeat && self.drag.is_none() && f.capture.is_none() {
-                f.command = f.command.is_none().then(|| Command::new(self.theme));
+                f.command = f
+                    .command
+                    .is_none()
+                    .then(|| Command::new((*config::active()).clone()));
                 f.window.request_redraw();
             }
             return;
@@ -809,6 +1006,15 @@ impl App {
                 command::Action::Cancel => f.command = None,
                 command::Action::Apply(theme) => self.apply_theme(wid, theme),
             }
+            return;
+        }
+        if !f.error_dismissed
+            && self.drag.is_none()
+            && event.logical_key == Key::Named(NamedKey::Escape)
+            && !config::get().errors.is_empty()
+        {
+            f.error_dismissed = true;
+            f.window.request_redraw();
             return;
         }
         if self.drag.is_some() && event.logical_key == Key::Named(NamedKey::Escape) {
@@ -860,6 +1066,7 @@ impl App {
                                 .lock()
                                 .mode()
                                 .contains(TermMode::BRACKETED_PASTE);
+                            session.motion.keyboard_input(true, Instant::now());
                             session.scroll(Scroll::Bottom);
                             session.write(keyboard::paste(&text, bracketed));
                         }
@@ -896,6 +1103,7 @@ impl App {
                     self.transfer(
                         el,
                         Drag {
+                            grab_x: 0.,
                             source: wid,
                             item: Item::Pane(id),
                             start: Default::default(),
@@ -921,8 +1129,12 @@ impl ApplicationHandler<UserEvent> for App {
             self.new_tab(wid)
         }
     }
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        self.native_events(el)
+    }
     fn user_event(&mut self, el: &ActiveEventLoop, event: UserEvent) {
         let (id, event) = match event {
+            UserEvent::Reload(next) => return self.reload(next),
             UserEvent::Terminal(id, event) => (id, event),
             UserEvent::Control(req) => {
                 let _ = req.reply.send(self.control(req.id, req.action));
@@ -955,6 +1167,37 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
     fn window_event(&mut self, el: &ActiveEventLoop, wid: WindowId, event: WindowEvent) {
+        let native = self.dragging_native();
+        if native || self.floating.is_some() {
+            match event {
+                WindowEvent::CloseRequested
+                    if self.floating.as_ref().is_some_and(|t| t.window == wid) =>
+                {
+                    self.cancel();
+                    return;
+                }
+                WindowEvent::KeyboardInput { ref event, .. }
+                    if event.logical_key == Key::Named(NamedKey::Escape) =>
+                {
+                    self.cancel();
+                    return;
+                }
+                WindowEvent::MouseInput { .. } | WindowEvent::CursorMoved { .. } if native => {
+                    return;
+                }
+                WindowEvent::KeyboardInput { .. }
+                | WindowEvent::Touch(_)
+                | WindowEvent::Ime(_)
+                | WindowEvent::MouseWheel { .. } => return,
+                WindowEvent::RedrawRequested | WindowEvent::Resized(_)
+                    if self.floating.as_ref().is_some_and(|t| t.frozen)
+                        && self.drag.is_some_and(|d| d.source == wid) =>
+                {
+                    return;
+                }
+                _ => {}
+            }
+        }
         let Some(f) = self.frames.get_mut(&wid) else {
             return;
         };
@@ -972,9 +1215,14 @@ impl ApplicationHandler<UserEvent> for App {
                 {
                     f.size = size;
                     f.sync(&mut self.sessions);
+                    if let Some(place @ Place::Split(..)) =
+                        f.hint.take_if(|p| matches!(p, Place::Split(..)))
+                    {
+                        self.preview(Destination::Inside(wid, place));
+                    }
                 }
             }
-            WindowEvent::RedrawRequested => f.draw(&mut self.sessions, self.theme),
+            WindowEvent::RedrawRequested => f.draw(&mut self.sessions, &config::active()),
             WindowEvent::ModifiersChanged(m) => {
                 f.mods = m.state();
                 if !f.mods.control_key() {
@@ -992,6 +1240,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Ime(Ime::Commit(t)) => {
                 let s = self.sessions.get_mut(&f.tabs.current().focus).unwrap();
+                s.motion.keyboard_input(true, Instant::now());
                 s.scroll(Scroll::Bottom);
                 s.write(t)
             }
@@ -1005,7 +1254,7 @@ impl ApplicationHandler<UserEvent> for App {
                 for pane in &f.panes {
                     self.sessions.get_mut(&pane.id).unwrap().pointer = Default::default()
                 }
-                if self.drag.is_some_and(|d| d.source == wid) {
+                if self.drag.is_some_and(|d| d.source == wid) && !self.dragging_native() {
                     self.cancel()
                 }
             }
@@ -1024,11 +1273,40 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     let d = *d;
                     if d.moved {
+                        let tear = position.x < 0.
+                            || position.x >= f.size.width as f64
+                            || position.y < 0.
+                            || position.y >= f.size.height as f64;
+                        if tear && self.dnd.as_mut().and_then(|n| n.start(&f.window)).is_some() {
+                            f.tab_motion.drag = None;
+                            self.preview(Destination::Outside(None));
+                            return;
+                        }
+                        if let Item::Tab(id) = d.item {
+                            f.tab_motion.drag = Some((id, position.x - d.grab_x));
+                            f.window.request_redraw();
+                        }
                         let dest = self.destination(d, position);
-                        self.preview(dest)
+                        self.preview(dest);
+                        if let Destination::Outside(Some(pos)) = dest {
+                            self.detach(el, d, Some(pos));
+                        }
                     }
                 } else {
                     f.pointer(event, &mut self.sessions)
+                }
+            }
+            WindowEvent::MouseInput { state, .. }
+                if !f.error_dismissed
+                    && f.command.is_none()
+                    && self.drag.is_none()
+                    && f.capture.is_none()
+                    && f.cursor.y < (bar::ERROR_ROWS * CELL_HEIGHT) as f64
+                    && !config::get().errors.is_empty() =>
+            {
+                if !state.is_pressed() {
+                    f.error_dismissed = true;
+                    f.window.request_redraw();
                 }
             }
             WindowEvent::MouseInput {
@@ -1037,9 +1315,15 @@ impl ApplicationHandler<UserEvent> for App {
                 ..
             } if f.command.is_some() && !state.is_pressed() => {
                 let row = f.cursor.y as usize / CELL_HEIGHT as usize;
-                if row > 0 && row <= THEMES.len() {
-                    self.apply_theme(wid, &THEMES[row - 1]);
-                } else if row > THEMES.len() {
+                let config = config::get();
+                let themes = f
+                    .command
+                    .as_ref()
+                    .unwrap()
+                    .visible(&config.themes, f.size.height);
+                if row > 0 && row <= themes.len() {
+                    self.apply_theme(wid, themes[row - 1].clone());
+                } else if row > themes.len() {
                     f.command = None;
                     f.window.request_redraw();
                 }
@@ -1112,9 +1396,12 @@ fn main() {
             std::process::exit(1);
         }
     }
+    let watcher = reload::init();
+    config::activate(config::get().initial_theme_with(command::saved).clone());
+    apus::prewarm_fonts();
     let mut builder = EventLoop::<UserEvent>::with_user_event();
-    // Native Wayland does not expose global window coordinates.
-    if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
+    // winit prefers Wayland and falls back to X11 on X-only desktops.
+    if std::env::var("APUS_BACKEND").as_deref() == Ok("x11") {
         use winit::platform::x11::EventLoopBuilderExtX11;
         builder.with_x11();
     }
@@ -1124,13 +1411,17 @@ fn main() {
             .map_err(|e| eprintln!("Apus: control socket: {e}"))
             .ok(),
         clipboard: None,
-        theme: command::load(),
         events: el.create_proxy(),
         next: 1,
         frames: Default::default(),
         sessions: Default::default(),
         drag: None,
+        dnd: wayland_drag::Dnd::new(el.owned_display_handle()),
+        floating: None,
         order: vec![],
     };
+    if let Some(watcher) = watcher {
+        watcher.start(el.create_proxy());
+    }
     el.run_app(&mut app).unwrap()
 }

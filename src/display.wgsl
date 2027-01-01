@@ -8,13 +8,19 @@ override naive_atlas: bool = false;
 
 struct VertexOutput {
     @builtin(position) position: vec4f,
-    @location(0) @interpolate(flat) origin: vec2u,
+    @location(0) @interpolate(flat) origin: vec2i,
+    @location(1) @interpolate(flat) fill: u32,
 }
 
 @vertex
 fn vertex(@builtin(vertex_index) i: u32, @builtin(instance_index) offset: u32) -> VertexOutput {
     let triangle = array<vec2f, 3>(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
-    return VertexOutput(vec4f(triangle[i], 0, 1), vec2u(offset & 65535u, offset >> 16u));
+    var origin = vec2i(i32(offset & 65535u), i32(offset >> 16u));
+    if i >= 6u {
+        origin = vec2i(i32(offset) - 65536, 0);
+    }
+    let fill = select(0u, offset | 0x1000000u, i >= 3u && i < 6u);
+    return VertexOutput(vec4f(triangle[i % 3u], 0, 1), origin, fill);
 }
 
 fn rgb(n: u32) -> vec3f {
@@ -65,7 +71,9 @@ fn fragment(input: VertexOutput) -> @location(0) vec4f {
     let grid = p / size;
     let local = p % size;
     var color = rgb(cells[1].x);
-    if grid.x < header.x && u32(pos.y) < header.y * size.y {
+    if input.fill != 0u {
+        color = rgb(input.fill);
+    } else if grid.x < header.x && u32(pos.y) < header.y * size.y {
         let ring = (motion.y & 0x80000000u) != 0u;
         let cached = (motion.y & 0x40000000u) != 0u;
         let rows = header.y + select(0u, 1u, ring && !cached);
@@ -96,5 +104,5 @@ fn fragment(input: VertexOutput) -> @location(0) vec4f {
     if (cells[1].y & 1u) != 0u {
         color = select(pow((color + .055) / 1.055, vec3f(2.4)), color / 12.92, color <= vec3f(.04045));
     }
-    return vec4f(color, 1.);
+    return vec4f(color, select(1., .16, (input.fill & 0x2000000u) != 0u));
 }

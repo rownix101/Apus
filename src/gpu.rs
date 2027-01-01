@@ -62,6 +62,7 @@ pub struct Renderer {
     screen: screen::Screen,
     retained: Option<Texture>,
     valid: bool,
+    grid_stale: bool,
     device: Device,
     staging: Uploads,
     glyph_inputs: Option<GlyphInputs>,
@@ -75,6 +76,7 @@ pub struct Renderer {
     grid: Option<(Buffer, BindGroup)>,
     uploads: Vec<std::ops::Range<usize>>,
     scatter: Option<Scatter>,
+    labels_resident: bool,
     full_snapshot: Vec<screen::Word>,
     cells: Vec<Packed>,
     format: TextureFormat,
@@ -97,7 +99,7 @@ impl Renderer {
             Ok("reuse") => UploadMode::Reuse,
             _ => UploadMode::Ring,
         };
-        Self::build(device, queue, format, mode, upload, cell)
+        Self::build(device, queue, format, mode, upload, cell, None)
     }
 
     pub fn with_upload(
@@ -107,7 +109,29 @@ impl Renderer {
         mode: Mode,
         upload: UploadMode,
     ) -> Self {
-        Self::build(device, queue, format, mode, upload, CellSize::default())
+        Self::build(
+            device,
+            queue,
+            format,
+            mode,
+            upload,
+            CellSize::default(),
+            None,
+        )
+    }
+
+    /// Panes share the window's raster pipeline. Cell size only changes
+    /// dispatch dimensions and glyph data, and each atlas stays independent.
+    pub fn for_pane(&self, queue: &Queue, mode: Mode, cell: CellSize) -> Self {
+        Self::build(
+            &self.device,
+            queue,
+            self.format,
+            mode,
+            self.staging.mode,
+            cell,
+            (!self.mode.naive()).then_some(&self.compute),
+        )
     }
 
     pub fn cell_size(&self) -> CellSize {
@@ -121,6 +145,7 @@ impl Renderer {
         mode: Mode,
         upload: UploadMode,
         cell: CellSize,
+        shared: Option<&ComputePipeline>,
     ) -> Self {
         if mode.naive() {
             assert_eq!(cell, CellSize::default());
@@ -130,6 +155,7 @@ impl Renderer {
         fonts.cell = cell;
         fonts.edge_limit =
             device.limits().max_storage_buffer_binding_size as usize / size_of::<[f32; 4]>();
+        let raster = || shared.cloned().unwrap_or_else(|| pipeline(device));
         let groups = [cell.stride().div_ceil(20), cell.height()];
         #[cfg(feature = "bench-ab")]
         let (compute, dispatch, scatter_threshold) = match mode {
@@ -138,11 +164,11 @@ impl Renderer {
                 [3, 3],
                 4,
             ),
-            Mode::Unbatched => (pipeline(device), groups, usize::MAX),
-            _ => (pipeline(device), groups, 4),
+            Mode::Unbatched => (raster(), groups, usize::MAX),
+            _ => (raster(), groups, 4),
         };
         #[cfg(not(feature = "bench-ab"))]
-        let (compute, dispatch, scatter_threshold) = (pipeline(device), groups, 4);
+        let (compute, dispatch, scatter_threshold) = (raster(), groups, 4);
         let shader = device.create_shader_module(include_wgsl!("display.wgsl"));
         let display = device.create_render_pipeline(&RenderPipelineDescriptor {
             label: None,
@@ -156,7 +182,11 @@ impl Renderer {
             fragment: Some(FragmentState {
                 module: &shader,
                 entry_point: None,
-                targets: &[Some(format.into())],
+                targets: &[Some(ColorTargetState {
+                    format,
+                    blend: (mode == Mode::Full).then_some(BlendState::ALPHA_BLENDING),
+                    write_mask: ColorWrites::ALL,
+                })],
                 compilation_options: PipelineCompilationOptions {
                     constants: &[
                         ("cell_width", cell.width() as f64),
@@ -178,6 +208,7 @@ impl Renderer {
             screen: Default::default(),
             retained: None,
             valid: false,
+            grid_stale: false,
             device: device.clone(),
             staging: Uploads::new(device, queue, upload),
             glyph_inputs: None,
@@ -192,6 +223,7 @@ impl Renderer {
             grid: None,
             uploads: vec![],
             scatter: None,
+            labels_resident: false,
             full_snapshot: vec![],
             cells: vec![],
         }
@@ -205,9 +237,9 @@ impl Renderer {
         now: std::time::Instant,
     ) {
         if motion.cell != self.cell {
-            let theme = motion.theme;
+            let theme = motion.theme.clone();
             *motion = crate::motion::Motion::with_cell(self.cell);
-            motion.set_theme(theme);
+            motion.theme = theme;
         }
         if self.mode == Mode::Full {
             if term.readline_repainting(now)
@@ -218,6 +250,7 @@ impl Renderer {
                 motion.active = true;
                 return;
             }
+            self.labels_resident = false;
             self.full_snapshot = screen::snapshot(term, motion, now);
         } else {
             self.screen.capture(term, motion, now);
@@ -432,6 +465,27 @@ impl Renderer {
         }
         self.update_colors(encoder, &mut stats);
         let dense = self.screen.dense();
+        // Clearing a pane needs only the fill colour. Keep the CPU grid current
+        // and upload it in full when text or a cursor becomes visible again.
+        if self.mode == Mode::Incremental
+            && dense
+            && !self.screen.reset
+            && let Paint::Pane(area) = paint_mode
+            && let Some((_, group)) = &self.grid
+            && let Some(bg) = self.screen.solid_background(area)
+        {
+            stats.staged_bytes = self.staging.finish(encoder);
+            stats.shaded_pixels = paint(
+                encoder,
+                target,
+                &self.display,
+                group,
+                Paint::Decorations(&[Decoration::Fill(area, bg)]),
+            );
+            self.valid = false;
+            self.grid_stale = true;
+            return stats;
+        }
         let cached = !matches!(self.mode, Mode::Full | Mode::Direct)
             && !self.screen.fading()
             && (!dense || self.screen.reset)
@@ -510,11 +564,6 @@ impl Renderer {
         let rows = lines.len() as u32;
         assert_eq!(self.mode, Mode::Full);
         assert_eq!(words.len(), (cols * rows) as usize);
-        self.full_snapshot.clear();
-        self.full_snapshot
-            .extend([[cols, rows, bg, 0], [0, u32::MAX, 0, 0]]);
-        self.full_snapshot.extend_from_slice(words);
-        self.prepare();
         // Clear the gutters in the same colour space as display.wgsl.
         let channel = |shift: u32| {
             let x = f64::from((bg >> shift) & 255) / 255.;
@@ -532,7 +581,39 @@ impl Renderer {
             b: channel(0),
             a: 1.,
         };
-        self.encode_frame(encoder, target, Paint::Labels(lines, Some(clear)));
+        let mode = Paint::Labels(lines, Some(clear));
+        let header = [cols, rows, bg, self.format.is_srgb() as u32];
+        // Line positions and decorations are draw parameters. Moving a tab
+        // or repainting a pane need not rebuild or upload unchanged text.
+        if self.labels_resident
+            && self.full_snapshot[0] == header
+            && &self.full_snapshot[2..] == words
+        {
+            let (_, group) = self.grid.as_ref().unwrap();
+            paint(encoder, target, &self.display, group, mode);
+            return;
+        }
+        self.full_snapshot.clear();
+        self.full_snapshot.extend([header, [0, u32::MAX, 0, 0]]);
+        self.full_snapshot.extend_from_slice(words);
+        self.prepare();
+        self.encode_frame(encoder, target, mode);
+        self.labels_resident = true;
+    }
+
+    /// Draw chrome using the prepared label grid, without another upload.
+    pub fn decorate(&self, encoder: &mut CommandEncoder, target: &Texture, items: &[Decoration]) {
+        if items.is_empty() {
+            return;
+        }
+        let (_, group) = self.grid.as_ref().unwrap();
+        paint(
+            encoder,
+            target,
+            &self.display,
+            group,
+            Paint::Decorations(items),
+        );
     }
 
     /// Reuse the prepared label grid above pane bodies without a second upload.
@@ -591,7 +672,11 @@ impl Renderer {
                 self.uploads.push(dirty);
             }
         }
-        if allocate || self.mode == Mode::Full || self.screen.reset {
+        if std::mem::take(&mut self.grid_stale)
+            || allocate
+            || self.mode == Mode::Full
+            || self.screen.reset
+        {
             self.uploads.clear();
             self.uploads.push(0..self.cells.len());
         } else {
@@ -684,12 +769,20 @@ impl Scatter {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum Decoration {
+    Fill(screen::Rect, u32),
+    Tint(screen::Rect, u32),
+    Tab { bounds: screen::Rect, source_x: u32 },
+}
+
 #[derive(Clone, Copy)]
 enum Paint<'a> {
     Full,
     Dirty(&'a [screen::Rect]),
     Pane(screen::Rect),
     Labels(&'a [u32], Option<Color>),
+    Decorations(&'a [Decoration]),
 }
 
 fn paint(
@@ -721,7 +814,26 @@ fn paint(
     });
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, group, &[]);
-    if let Paint::Labels(lines, _) = mode {
+    if let Paint::Decorations(items) = mode {
+        let mut area = 0;
+        for &item in items {
+            // Triangle 1 is a solid RGB fill, triangle 2 shifts the label row.
+            let (r, vertices, data) = match item {
+                Decoration::Tint(r, rgb) => (r, 3..6, (rgb & 0xffffff) | 0x2000000),
+                Decoration::Fill(r, rgb) => (r, 3..6, rgb & 0xffffff),
+                Decoration::Tab { bounds, source_x } => (bounds, 6..9, 65536 + bounds.x - source_x),
+            };
+            let w = r.width.min(target.width().saturating_sub(r.x));
+            let h = r.height.min(target.height().saturating_sub(r.y));
+            if w == 0 || h == 0 {
+                continue;
+            }
+            pass.set_scissor_rect(r.x, r.y, w, h);
+            pass.draw(vertices, data..data + 1);
+            area += u64::from(w) * u64::from(h);
+        }
+        area
+    } else if let Paint::Labels(lines, _) = mode {
         // Pack only header rows. Skip the terminal bodies even for nested splits.
         for (row, &line) in lines.iter().enumerate() {
             let y = line * crate::CELL_HEIGHT;

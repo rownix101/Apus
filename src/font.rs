@@ -4,7 +4,6 @@ use std::{
     fs::File,
     io::Read,
     os::unix::fs::MetadataExt,
-    process::Command,
     sync::{Arc, OnceLock},
 };
 use ttf_parser::{Face, OutlineBuilder};
@@ -66,8 +65,11 @@ fn shape(face: &Face<'_>, text: &str) -> rustybuzz::GlyphBuffer {
     rustybuzz::shape(&rustybuzz::Face::from_face(face.clone()), &[], input)
 }
 
-fn color_strike(text: &str) -> Option<ttf_parser::RasterGlyphImage<'static>> {
-    Fonts::sources()
+fn color_strike<'a>(
+    faces: &'a [FontSource],
+    text: &str,
+) -> Option<ttf_parser::RasterGlyphImage<'a>> {
+    faces
         .iter()
         .filter(|s| !s.bold)
         .filter_map(FontSource::face)
@@ -84,8 +86,8 @@ fn color_strike(text: &str) -> Option<ttf_parser::RasterGlyphImage<'static>> {
         })
 }
 
-fn shaped_outline(
-    faces: impl Iterator<Item = &'static Face<'static>>,
+fn shaped_outline<'a>(
+    faces: impl Iterator<Item = &'a Face<'a>>,
     text: &str,
     edges: &mut Vec<[f32; 4]>,
 ) -> bool {
@@ -159,22 +161,34 @@ struct FontFile {
     bytes: OnceLock<Option<FontData>>,
 }
 
+self_cell::self_cell! {
+    struct ParsedFace {
+        owner: Arc<FontFile>,
+        #[covariant]
+        dependent: Face,
+    }
+}
+
 struct FontSource {
     bold: bool,
     path: String,
     file: Arc<FontFile>,
     index: u32,
-    parsed: OnceLock<Option<Face<'static>>>,
+    parsed: OnceLock<Option<ParsedFace>>,
 }
 
 impl FontSource {
-    fn face(&'static self) -> Option<&'static Face<'static>> {
+    fn face(&self) -> Option<&Face<'_>> {
         self.parsed
             .get_or_init(|| {
-                let bytes = self.file.bytes.get_or_init(|| FontData::load(&self.path));
-                Face::parse(bytes.as_ref()?.bytes(), self.index).ok()
+                ParsedFace::try_new(self.file.clone(), |file| {
+                    let bytes = file.bytes.get_or_init(|| FontData::load(&self.path));
+                    Face::parse(bytes.as_ref().ok_or(())?.bytes(), self.index).map_err(|_| ())
+                })
+                .ok()
             })
             .as_ref()
+            .map(ParsedFace::borrow_dependent)
     }
 }
 
@@ -184,7 +198,7 @@ struct ColorGlyph {
 }
 
 pub struct Fonts {
-    faces: &'static [FontSource],
+    faces: Arc<[FontSource]>,
     cache: HashMap<u32, u32>,
     // Direct-mapped front cache for hot Unicode scalars. Slot 0 is valid for NUL.
     recent: [(u32, u32); 512],
@@ -199,44 +213,60 @@ pub struct Fonts {
     pub edge_limit: usize,
 }
 
+/// Overlap font discovery with window and Vulkan initialization. The first
+/// renderer shares the cache lock and finishes discovery itself if needed.
+pub fn prewarm_fonts() {
+    let _ = std::thread::Builder::new()
+        .name("apus-fonts".into())
+        .spawn(|| {
+            Fonts::sources();
+        });
+}
+
 impl Fonts {
-    fn sources() -> &'static [FontSource] {
-        // A TTC can supply multiple fallback faces. Read it once, on first use.
-        static FACES: OnceLock<Vec<FontSource>> = OnceLock::new();
-        FACES.get_or_init(|| {
-            let mut faces = Vec::new();
-            let mut files = HashMap::<String, Arc<FontFile>>::new();
-            for pattern in [
-                "monospace:bold",
-                "monospace:lang=zh-cn:charset=4e2d:weight=bold",
-                "monospace",
-                "monospace:lang=zh-cn:charset=4e2d",
-                "sans:charset=2500",
-                "emoji:charset=1f600",
-                "sans:charset=1f600",
-                "sans:charset=1f5a5",
-                "sans:charset=1d400",
-            ] {
-                let Ok(out) = Command::new("fc-match")
-                    .args(["-f", "%{index} %{file}", pattern])
-                    .output()
-                else {
-                    continue;
-                };
-                let name = String::from_utf8_lossy(&out.stdout);
-                let Some((idx, path)) = name.split_once(' ') else {
-                    continue;
-                };
-                faces.push(FontSource {
-                    bold: pattern.ends_with("bold"),
-                    path: path.to_owned(),
-                    file: files.entry(path.to_owned()).or_default().clone(),
-                    index: idx.parse().unwrap_or(0),
-                    parsed: OnceLock::new(),
-                });
-            }
-            faces
-        })
+    fn sources() -> Arc<[FontSource]> {
+        // Keep the previous family alive until all renderers have switched.
+        type Cache = Option<(String, Arc<[FontSource]>)>;
+        static FACES: std::sync::Mutex<Cache> = std::sync::Mutex::new(None);
+        let mut cache = FACES.lock().unwrap();
+        let family = &crate::config::active().font;
+        if let Some((name, faces)) = &*cache
+            && name == family
+        {
+            return faces.clone();
+        }
+        let mut faces = Vec::new();
+        let mut files = HashMap::<String, Arc<FontFile>>::new();
+
+        let bold = format!("{family}:bold");
+        for (pattern, is_bold) in [
+            (bold.as_str(), true),
+            ("monospace:lang=zh-cn:charset=4e2d:weight=bold", true),
+            (family.as_str(), false),
+            ("monospace:lang=zh-cn:charset=4e2d", false),
+            ("sans:charset=2500", false),
+            ("emoji:charset=1f600", false),
+            ("sans:charset=1f600", false),
+            ("sans:charset=1f5a5", false),
+            ("sans:charset=1d400", false),
+        ] {
+            let Ok(name) = crate::fontconfig::query(pattern, c"%{index} %{file}") else {
+                continue;
+            };
+            let Some((idx, path)) = name.split_once(' ') else {
+                continue;
+            };
+            faces.push(FontSource {
+                bold: is_bold,
+                path: path.to_owned(),
+                file: files.entry(path.to_owned()).or_default().clone(),
+                index: idx.parse().unwrap_or(0),
+                parsed: OnceLock::new(),
+            });
+        }
+        let faces: Arc<[FontSource]> = faces.into();
+        *cache = Some((family.clone(), faces.clone()));
+        faces
     }
 
     pub fn new() -> Self {
@@ -345,12 +375,12 @@ impl Fonts {
             return 0;
         }
         let start = self.edges.len();
-        let color = Self::prepare(self.faces, self.cell, c, &mut self.edges);
+        let color = Self::prepare(&self.faces, self.cell, c, &mut self.edges);
         self.commit(c, start, color)
     }
 
     fn prepare(
-        faces: &'static [FontSource],
+        faces: &[FontSource],
         cell: crate::CellSize,
         code: u32,
         edges: &mut Vec<[f32; 4]>,
@@ -375,7 +405,7 @@ impl Fonts {
         // Prefer a complete sequence, then the base of an incomplete ZWJ.
         let strike = text
             .filter(|s| !s.contains('\u{fe0e}'))
-            .and_then(color_strike);
+            .and_then(|text| color_strike(faces, text));
         if let Some(strike) = strike {
             if let Some(color) = decode(
                 strike,
@@ -399,7 +429,7 @@ impl Fonts {
     }
 
     fn outline(
-        faces: &'static [FontSource],
+        faces: &[FontSource],
         code: u32,
         c: char,
         sequence: Option<&str>,
@@ -472,7 +502,7 @@ impl Fonts {
         }) else {
             return;
         };
-        let faces = self.faces;
+        let faces = self.faces.clone();
         let cell = self.cell;
         // Indexed collection preserves first-use order for slot assignment.
         for pending in pending.chunks(256) {
@@ -481,7 +511,7 @@ impl Fonts {
                     .par_iter()
                     .map(|&c| {
                         let mut lines = Vec::new();
-                        let color = Self::prepare(faces, cell, c, &mut lines);
+                        let color = Self::prepare(&faces, cell, c, &mut lines);
                         (lines, color)
                     })
                     .collect()
@@ -586,7 +616,7 @@ impl OutlineBuilder for Path<'_> {
 #[test]
 fn recent_slots_handle_collisions_and_atlas_reset() {
     let mut fonts = Fonts {
-        faces: &[],
+        faces: Arc::default(),
         cache: HashMap::from([
             ('A' as u32, 1),
             ('一' as u32, 2),
@@ -623,7 +653,7 @@ fn recent_slots_handle_collisions_and_atlas_reset() {
 #[test]
 fn saturated_atlas_only_rebuilds_when_a_slot_can_be_reclaimed() {
     let mut fonts = Fonts {
-        faces: &[],
+        faces: Arc::default(),
         cache: (1..SLOTS as u32).map(|id| (0x4e00 + id, id)).collect(),
         recent: [(0, 0); 512],
         colors: vec![],

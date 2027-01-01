@@ -5,8 +5,42 @@ use alacritty_terminal::{
 };
 use std::time::Instant;
 
-const STEP_SECONDS: f32 = 0.060;
-const MAX_SECONDS: f32 = 0.110;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    pub enabled: bool,
+    pub cursor_ms: u16,
+    pub cursor_max_ms: u16,
+    pub scroll_ms: u16,
+    pub return_ms: u16,
+    pub page_ms: u16,
+    pub tab_ms: u16,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cursor_ms: 60,
+            cursor_max_ms: 110,
+            scroll_ms: 140,
+            return_ms: 180,
+            page_ms: 120,
+            tab_ms: 140,
+        }
+    }
+}
+
+impl Settings {
+    pub fn seconds(&self, ms: u16) -> f32 {
+        if self.enabled {
+            f32::from(ms) / 1000.
+        } else {
+            0.
+        }
+    }
+}
+
 const LEAD: f32 = 0.4;
 
 struct Tween {
@@ -66,13 +100,15 @@ struct Page {
 #[derive(Default)]
 pub struct Motion {
     pub(crate) cell: crate::CellSize,
-    pub(crate) theme: &'static crate::theme::Theme,
+    pub(crate) theme: crate::theme::Theme,
     // Pixel offsets relative to the terminal's integer display offset.
     scroll: Option<Tween>,
     fraction: f32,
     cursor: Option<Cursor>,
+    typing_until: Option<Instant>,
     page: Option<Page>,
     pub active: bool,
+    pub hide_cursor: bool,
 }
 
 impl Motion {
@@ -87,10 +123,15 @@ impl Motion {
     }
 
     // Navigation snapshots store resolved colours, so discard stale fades.
-    pub fn set_theme(&mut self, theme: &'static crate::theme::Theme) {
-        if !std::ptr::eq(self.theme, theme) {
+    pub fn set_theme(&mut self, theme: &crate::theme::Theme) {
+        if self.theme != *theme {
             self.page = None;
-            self.theme = theme;
+            if self.theme.motion != theme.motion {
+                self.cursor = None;
+                self.scroll = None;
+                self.active = false;
+            }
+            self.theme = theme.clone();
         }
     }
 
@@ -131,11 +172,12 @@ impl Motion {
         if delta != 0. || self.fraction != 0. {
             let from = delta + self.shift(now);
             self.fraction = 0.;
-            self.scroll = Some(Tween {
+            let seconds = self.theme.motion.seconds(self.theme.motion.scroll_ms);
+            self.scroll = (seconds > 0.).then_some(Tween {
                 from,
                 to: 0.,
                 start: now,
-                seconds: 0.14,
+                seconds,
             });
         }
     }
@@ -173,6 +215,12 @@ impl Motion {
         (rows, (rows * height - pixels) as u32)
     }
 
+    // A redraw can precede the echo, and a shell may repaint in multiple writes.
+    // Keep the caret aligned through that burst without scheduling a timer.
+    pub fn keyboard_input(&mut self, typing: bool, now: Instant) {
+        self.typing_until = typing.then(|| now + std::time::Duration::from_millis(100));
+    }
+
     pub(crate) fn snap_cursor(&mut self) {
         self.cursor = None;
     }
@@ -183,18 +231,26 @@ impl Motion {
             return [-100., -100.];
         };
         let to = [x as f32 * self.cell.width() as f32, y as f32 * self.row()];
+        let settings = self.theme.motion;
+        let step = settings.seconds(settings.cursor_ms);
+        if step == 0. {
+            return to;
+        }
+        if self.typing_until.is_some_and(|until| now < until) {
+            self.snap_cursor();
+        }
         let c = self.cursor.get_or_insert(Cursor {
             from: to,
             to,
             velocity: [0.; 2],
             start: now,
-            seconds: STEP_SECONDS,
+            seconds: step,
         });
         let (position, mut velocity) = c.sample(now);
         if c.to != to {
             let distance = (to[0] - position[0]).hypot(to[1] - position[1]);
-            let seconds = (STEP_SECONDS + 0.000075 * (distance - self.cell.width() as f32).max(0.))
-                .min(MAX_SECONDS);
+            let seconds = (step + 0.000075 * (distance - self.cell.width() as f32).max(0.))
+                .min(settings.seconds(settings.cursor_max_ms).max(step));
             // Bound the initial slope so repeats preserve momentum without overshooting.
             for i in 0..2 {
                 let limit = 3. * (1. + LEAD) * (to[i] - position[i]) / seconds;
@@ -222,18 +278,19 @@ impl Motion {
             let from = offset as f32 * self.row() + self.shift(now);
             term.scroll_display(Scroll::Bottom);
             self.fraction = 0.;
-            self.scroll = Some(Tween {
+            let seconds = self.theme.motion.seconds(self.theme.motion.return_ms);
+            self.scroll = (seconds > 0.).then_some(Tween {
                 from,
                 to: 0.,
                 start: now,
-                seconds: 0.18,
+                seconds,
             });
-        } else {
+        } else if self.theme.motion.enabled && self.theme.motion.page_ms > 0 {
             self.page = Some(Page {
                 cells: crate::screen::snapshot(
                     term,
                     &mut Self {
-                        theme: self.theme,
+                        theme: self.theme.clone(),
                         cell: self.cell,
                         ..Default::default()
                     },
@@ -274,7 +331,7 @@ impl Motion {
         let t = now
             .duration_since(page.started.unwrap_or(now))
             .as_secs_f32()
-            / 0.12;
+            / self.theme.motion.seconds(self.theme.motion.page_ms);
         if t >= 1. {
             self.page = None;
             return None;
@@ -312,6 +369,41 @@ mod tests {
         let mut parser: Processor = Default::default();
         parser.advance(&mut term, b"A\r\nB\r\nC\r\nD\r\nE");
         term
+    }
+
+    #[test]
+    fn theme_timing_and_disabled_motion() {
+        let now = Instant::now();
+        let mut term = history();
+        let mut m = Motion::default();
+        let mut t = m.theme.clone();
+        t.motion.cursor_ms = 20;
+        t.motion.scroll_ms = 200;
+        m.set_theme(&t);
+        m.cursor(Some((0, 0)), now);
+        m.cursor(Some((1, 0)), now);
+        assert_eq!(
+            m.cursor(Some((1, 0)), now + Duration::from_millis(21)),
+            [10., 0.]
+        );
+        m.scroll(&mut term, Scroll::Delta(1), now);
+        assert_eq!(m.scroll.as_ref().unwrap().seconds, 0.2);
+        t.motion.enabled = false;
+        m.set_theme(&t);
+        assert!(m.scroll.is_none());
+        assert_eq!(m.cursor(Some((3, 0)), now), [30., 0.]);
+        m.navigate(&mut term, now);
+        assert!(m.at_bottom(&term));
+        m.navigate(&mut term, now);
+        assert!(m.page.is_none());
+        t.motion.enabled = true;
+        t.motion.scroll_ms = 0;
+        t.motion.page_ms = 0;
+        m.set_theme(&t);
+        m.navigate(&mut term, now);
+        assert!(m.page.is_none());
+        m.scroll(&mut term, Scroll::Delta(1), now);
+        assert!(m.scroll.is_none());
     }
 
     #[test]
@@ -368,6 +460,28 @@ mod tests {
         m.scroll(&mut term, Scroll::Bottom, end);
         assert_eq!(snapshot(&term, &mut m, end)[2][0], b'D' as u32);
         assert!(!m.active);
+    }
+
+    #[test]
+    fn typing_tracks_echo_even_after_an_early_redraw() {
+        let mut m = Motion::default();
+        let start = Instant::now();
+        m.cursor(Some((0, 0)), start);
+        m.keyboard_input(true, start);
+        m.cursor(Some((0, 0)), start);
+        let echo = start + Duration::from_millis(10);
+        assert_eq!(m.cursor(Some((2, 0)), echo), [20., 0.]);
+        assert_eq!(m.cursor(Some((0, 1)), echo), [0., 22.]);
+        assert!(!m.active);
+        m.keyboard_input(false, echo);
+        assert_eq!(m.cursor(Some((1, 1)), echo), [0., 22.]);
+        assert!(m.active);
+        m.keyboard_input(true, echo);
+        assert_eq!(m.cursor(Some((2, 1)), echo), [20., 22.]);
+        assert_eq!(
+            m.cursor(Some((3, 1)), echo + Duration::from_millis(101)),
+            [20., 22.]
+        );
     }
 
     #[test]

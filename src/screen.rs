@@ -186,7 +186,8 @@ impl View {
         }
         let row = point.line.0 + offset;
         let rows = term.screen_lines();
-        let visible = (vi || term.mode().contains(TermMode::SHOW_CURSOR))
+        let visible = !motion.hide_cursor
+            && (vi || term.mode().contains(TermMode::SHOW_CURSOR))
             && term.cursor_style().shape != CursorShape::Hidden
             && (0..rows as i32 + i32::from(skip != 0)).contains(&row);
         // A tween across wrapped emoji runs draws the cursor over earlier
@@ -277,7 +278,7 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, motion: &mut Motion, now: Inst
         let source = &grid[Line(row as i32 - v.offset)][..];
         let selected = v.selected_columns(row, source);
         for (col, cell) in source.iter().enumerate() {
-            let data = word(cell, left, motion.theme, selected.contains(&col));
+            let data = word(cell, left, &motion.theme, selected.contains(&col));
             left = data[0];
             cells.push(data);
         }
@@ -410,7 +411,7 @@ pub struct Rect {
 /// of physical rows. One extra row covers both edges of a fractional scroll.
 #[derive(Default)]
 pub struct Screen {
-    theme: &'static Theme,
+    theme: Theme,
     view: View,
     reflowed: bool,
     head: usize,
@@ -444,7 +445,7 @@ impl Screen {
         // PTY reads. Keep both cursor animation and damage at the last frame.
         if term.readline_repainting(now)
             && (self.view.cols, self.view.rows) == (term.columns(), term.screen_lines())
-            && std::ptr::eq(self.theme, motion.theme)
+            && self.theme == motion.theme
         {
             self.reset = false;
             motion.active = true;
@@ -456,9 +457,11 @@ impl Screen {
         let next = View::sample(term, grid, motion, now);
         let rows = next.rows;
         let cols = next.cols;
-        self.reset = !std::ptr::eq(self.theme, motion.theme)
-            || (cols, rows) != (self.view.cols, self.view.rows);
-        self.theme = motion.theme;
+        let theme_changed = self.theme != motion.theme;
+        self.reset = theme_changed || (cols, rows) != (self.view.cols, self.view.rows);
+        if theme_changed {
+            self.theme = motion.theme.clone();
+        }
         self.collect_damage(term, next, layout.is_some() || self.reflowed);
         self.reflowed = layout.is_some();
         // Navigation can arrive while PTY output is still pending. Only reuse
@@ -558,7 +561,7 @@ impl Screen {
             let fresh = &mut self.scratch[start..end];
             let selected = next.selected_columns(b.line, source);
             for (i, (cell, out)) in source[start..end].iter().zip(fresh.iter_mut()).enumerate() {
-                *out = word(cell, left, self.theme, selected.contains(&(start + i)));
+                *out = word(cell, left, &self.theme, selected.contains(&(start + i)));
                 left = out[0];
             }
             let old = &mut self.raw[base + start..base + end];
@@ -729,6 +732,28 @@ impl Screen {
                 head | self.fade | (u32::from(cached) << 30) | (1 << 31),
             ],
         ])
+    }
+
+    /// A solid fill must cover exactly the visible cells, excluding the spare ring row.
+    pub fn solid_background(&self, area: Rect) -> Option<u32> {
+        let v = self.view;
+        if v.cursor.is_some()
+            || self.fading()
+            || v.skip != 0
+            || area.width != v.cols as u32 * v.cell.width()
+            || area.height != self.height()
+        {
+            return None;
+        }
+        let start = self.head * v.cols;
+        let end = start + v.rows * v.cols;
+        let count = (v.rows + 1) * v.cols;
+        let bg = self.raw[start][2];
+        self.raw[start..end.min(count)]
+            .iter()
+            .chain(&self.raw[..end.saturating_sub(count)])
+            .all(|&[ch, _, color, flags]| ch == 32 && color == bg && flags == 0)
+            .then_some(bg)
     }
 
     pub fn dense(&self) -> bool {

@@ -1,7 +1,14 @@
-//! Built-in sRGB palettes. Extended xterm colours and explicit RGB stay unchanged.
-#[derive(Debug, PartialEq, Eq)]
+//! Shared TOML format for embedded and user themes.
+use crate::{CellSize, config::decode};
+use serde::{Deserialize, Deserializer, de::Error};
+use std::sync::LazyLock;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Theme {
-    pub name: &'static str,
+    pub name: String,
+    pub font: String,
+    pub cell: CellSize,
+    pub motion: crate::motion::Settings,
     pub bg: u32,
     pub fg: u32,
     pub bar: u32,
@@ -11,73 +18,62 @@ pub struct Theme {
     pub ansi: [u32; 16],
 }
 
-pub static THEMES: &[Theme] = &[
-    Theme {
-        name: "midnight",
-        bg: 0x10141c,
-        fg: 0xd6deef,
-        bar: 0x0a0e16,
-        surface: 0x202c40,
-        muted: 0x95a6c1,
-        accent: 0x79e2cf,
-        ansi: [
-            0x181c25, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xc0caf5,
-            0x565f89, 0xff899d, 0xb6e888, 0xffce87, 0x95baff, 0xd4b5ff, 0x98ecff, 0xffffff,
-        ],
-    },
-    Theme {
-        name: "iris",
-        bg: 0x201d30,
-        fg: 0xeee7ff,
-        bar: 0x161422,
-        surface: 0x39324f,
-        muted: 0xb5a9ce,
-        accent: 0xd4b1ff,
-        ansi: [
-            0x15131f, 0xff859b, 0x9be4b6, 0xffd495, 0x93baff, 0xd9a3ff, 0x86e1ed, 0xe0d9ed,
-            0x877fa1, 0xffa2be, 0xb5f4d3, 0xffe4b9, 0xb4cdff, 0xeac1ff, 0xbafaff, 0xffffff,
-        ],
-    },
-    Theme {
-        name: "pine",
-        bg: 0x10201e,
-        fg: 0xd4e6dc,
-        bar: 0x091613,
-        surface: 0x213d38,
-        muted: 0x96b9ac,
-        accent: 0xb7df86,
-        ansi: [
-            0x0b1615, 0xf08e80, 0xaedb88, 0xedc780, 0x86bddd, 0xd8a3d5, 0x75d6be, 0xd4e6dc,
-            0x70968b, 0xffa399, 0xc5f5a5, 0xffdf9d, 0xa9d8ff, 0xf3beed, 0x98fbe3, 0xf8fff9,
-        ],
-    },
-    Theme {
-        name: "ember",
-        bg: 0x211b1a,
-        fg: 0xf2dfcf,
-        bar: 0x171211,
-        surface: 0x42302b,
-        muted: 0xc0a599,
-        accent: 0xffb272,
-        ansi: [
-            0x161110, 0xff826e, 0xb9d485, 0xf3c675, 0x97bde1, 0xe4a0cb, 0x87d2c4, 0xead5bd,
-            0x997f73, 0xffa18b, 0xd4ed9f, 0xffdc94, 0xb9d8fa, 0xfbbfe1, 0xabefdb, 0xfff7ed,
-        ],
-    },
-    Theme {
-        name: "paper",
-        bg: 0xfaf7ef,
-        fg: 0x302f39,
-        bar: 0xebe7dc,
-        surface: 0xd8e2ee,
-        muted: 0x5b6271,
-        accent: 0x21579b,
-        ansi: [
-            0x292933, 0xb12938, 0x286c43, 0x905205, 0x2254a2, 0x844197, 0x006e78, 0xd7d4cc,
-            0x696874, 0xc73942, 0x357848, 0x9b6009, 0x3169b9, 0x9655a4, 0x007e84, 0xffffff,
-        ],
-    },
-];
+// File names also define the theme picker order. The first theme is the default.
+macro_rules! embedded {
+    ($($name:literal),+ $(,)?) => {
+        [$(($name, include_str!(concat!("../themes/", $name, ".toml")))),+]
+    };
+}
+
+const BUILT_INS: &[(&str, &str)] = &embedded!("midnight", "iris", "pine", "ember", "paper");
+
+pub static THEMES: LazyLock<Vec<Theme>> = LazyLock::new(|| {
+    BUILT_INS
+        .iter()
+        .map(|&(name, text)| {
+            // Require complete palettes. Looking up a default here would re-enter THEMES.
+            Theme::parse(name.into(), text, &[])
+                .unwrap_or_else(|e| panic!("themes/{name}.toml: {e}"))
+        })
+        .collect()
+});
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThemeFile {
+    base: Option<String>,
+    font: Option<String>,
+    cell_width: Option<u32>,
+    #[serde(default)]
+    colors: Colors,
+    #[serde(default)]
+    motion: crate::motion::Settings,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Colors {
+    background: Option<Color>,
+    foreground: Option<Color>,
+    bar: Option<Color>,
+    surface: Option<Color>,
+    muted: Option<Color>,
+    accent: Option<Color>,
+    ansi: Option<[Color; 16]>,
+}
+
+struct Color(u32);
+
+impl<'de> Deserialize<'de> for Color {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        s.strip_prefix('#')
+            .filter(|hex| hex.len() == 6 && hex.bytes().all(|c| c.is_ascii_hexdigit()))
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .map(Color)
+            .ok_or_else(|| D::Error::custom("expected #RRGGBB"))
+    }
+}
 
 impl Default for &'static Theme {
     fn default() -> Self {
@@ -85,8 +81,134 @@ impl Default for &'static Theme {
     }
 }
 
+impl Default for Theme {
+    fn default() -> Self {
+        THEMES[0].clone()
+    }
+}
+
 impl Theme {
+    pub(crate) fn parse(name: String, text: &str, bases: &[Theme]) -> Result<Self, String> {
+        let file: ThemeFile = decode(text)?;
+        let base = match file.base.as_deref() {
+            Some(name) => Some(
+                bases
+                    .iter()
+                    .find(|t| t.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| format!("unknown base theme {name}"))?,
+            ),
+            None => bases.first(),
+        };
+        let font = file.font.as_deref().unwrap_or("monospace").trim();
+        if font.is_empty() || font.chars().any(char::is_control) {
+            return Err("font must be a non-empty family name".into());
+        }
+        let width = file.cell_width.unwrap_or(crate::CELL_WIDTH);
+        if !(6..=24).contains(&width) {
+            return Err("cell_width must be between 6 and 24".into());
+        }
+        if file.motion.cursor_max_ms < file.motion.cursor_ms {
+            return Err("motion.cursor_max_ms must be at least motion.cursor_ms".into());
+        }
+        let colors = file.colors;
+        let color = |key: &str, value: Option<Color>, inherited: fn(&Theme) -> u32| {
+            value
+                .map(|v| v.0)
+                .or_else(|| base.map(inherited))
+                .ok_or_else(|| format!("missing colors.{key}"))
+        };
+        Ok(Self {
+            name,
+            font: font.into(),
+            cell: CellSize(width),
+            motion: file.motion,
+            bg: color("background", colors.background, |t| t.bg)?,
+            fg: color("foreground", colors.foreground, |t| t.fg)?,
+            bar: color("bar", colors.bar, |t| t.bar)?,
+            surface: color("surface", colors.surface, |t| t.surface)?,
+            muted: color("muted", colors.muted, |t| t.muted)?,
+            accent: color("accent", colors.accent, |t| t.accent)?,
+            ansi: colors
+                .ansi
+                .map(|a| a.map(|c| c.0))
+                .or_else(|| base.map(|t| t.ansi))
+                .ok_or("missing colors.ansi")?,
+        })
+    }
+
     pub fn find(name: &str) -> Option<&'static Self> {
         THEMES.iter().find(|t| t.name.eq_ignore_ascii_case(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_palettes_are_complete_and_reusable_as_user_themes() {
+        let mut names = std::collections::BTreeSet::new();
+        for &(name, text) in BUILT_INS {
+            assert!(names.insert(name), "duplicate theme {name}");
+            let embedded = Theme::find(name).unwrap();
+            assert_eq!(&Theme::parse(name.into(), text, &THEMES).unwrap(), embedded);
+            let derived =
+                Theme::parse("test".into(), &format!("base = '{name}'"), &THEMES).unwrap();
+            assert_eq!(derived.ansi, embedded.ansi);
+            assert_eq!(derived.bg, embedded.bg);
+        }
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("themes");
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "toml") {
+                assert!(
+                    names.contains(path.file_stem().unwrap().to_str().unwrap()),
+                    "{} is missing from BUILT_INS",
+                    path.display()
+                );
+            }
+        }
+        assert!(Theme::parse("incomplete".into(), "", &[]).is_err());
+        assert_eq!(Theme::default().name, "midnight");
+    }
+
+    #[test]
+    fn user_theme_inherits_palette_and_sets_font_and_motion() {
+        let t = Theme::parse(
+            "dusk".into(),
+            include_str!("../docs/themes/dusk.toml"),
+            &THEMES,
+        )
+        .unwrap();
+        assert_eq!(t.cell.width(), 11);
+        assert_eq!(t.motion.scroll_ms, 100);
+        assert_eq!(t.ansi, Theme::find("iris").unwrap().ansi);
+        let t = Theme::parse(
+            "example".into(),
+            "font='Example Mono'\n[motion]\nenabled=false",
+            &THEMES,
+        )
+        .unwrap();
+        assert_eq!(t.font, "Example Mono");
+        assert!(!t.motion.enabled);
+        assert_eq!(t.bg, Theme::default().bg);
+    }
+
+    #[test]
+    fn rejects_invalid_theme_fields() {
+        for text in [
+            "base='unknown'",
+            "font=' '",
+            "cell_width=25",
+            "[motion]\nscroll_ms=-2",
+            "[motion]\nscrol_ms=3",
+            "[colors]\nbar='#123'",
+            "[colors]\nansi=['#ffffff']",
+        ] {
+            assert!(
+                Theme::parse("test".into(), text, &THEMES).is_err(),
+                "{text}"
+            );
+        }
     }
 }

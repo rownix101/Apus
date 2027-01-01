@@ -20,6 +20,14 @@ pub use self::row::Row;
 use self::storage::Storage;
 
 pub trait GridCell: Sized {
+    /// Supply a blank row when a spare scrollback slot enters the viewport.
+    fn blank_row(columns: usize) -> Row<Self>
+    where
+        Self: Default,
+    {
+        Row::new(columns)
+    }
+
     /// Check if the cell contains any content.
     fn is_empty(&self) -> bool;
 
@@ -157,6 +165,9 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
             self.raw.shrink_lines(current_history_size - history_size);
         }
         self.display_offset = min(self.display_offset, history_size);
+        if history_size < self.max_scroll_limit {
+            self.raw.truncate();
+        }
         self.max_scroll_limit = history_size;
     }
 
@@ -170,13 +181,6 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
             Scroll::Top => self.history_size(),
             Scroll::Bottom => 0,
         };
-    }
-
-    fn increase_scroll_limit(&mut self, count: usize) {
-        let count = min(count, self.max_scroll_limit - self.history_size());
-        if count != 0 {
-            self.raw.initialize(count, self.columns);
-        }
     }
 
     fn decrease_scroll_limit(&mut self, count: usize) {
@@ -249,6 +253,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
     /// Move lines at the bottom toward the top.
     ///
     /// This is the performance-sensitive part of scrolling.
+    #[inline(always)]
     pub fn scroll_up<D>(&mut self, region: &Range<Line>, positions: usize)
     where
         T: ResetDiscriminant<D>,
@@ -270,23 +275,22 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
 
         // Only rotate the entire history if the active region starts at the top.
         if region.start == 0 {
-            // Create scrollback for the new lines.
-            self.increase_scroll_limit(positions);
-
-            // Swap the lines fixed at the top to their target positions after rotation.
-            //
-            // Since we've made sure that the rotation will never rotate away the entire region, we
-            // know that the position of the fixed lines before the rotation must already be
-            // visible.
-            //
-            // We need to start from the bottom, to make sure the fixed lines aren't swapped with
-            // each other.
-            for i in (0..region.start.0).rev().map(Line::from) {
-                self.raw.swap(i, i + positions);
+            let remaining = self.max_scroll_limit - self.history_size();
+            if remaining == 0 {
+                if positions == 1 && region.end == self.lines {
+                    self.raw.recycle_bottom().reset(&self.cursor.template);
+                    return;
+                }
+                self.raw.rotate_up(positions);
+            } else {
+                // The last growth must trim spare slots after a resize.
+                if positions == 1 && region.end == self.lines && remaining > 1
+                    && self.raw.try_grow_one(self.columns, &self.cursor.template)
+                {
+                    return;
+                }
+                self.raw.grow_history(positions, remaining, self.columns);
             }
-
-            // Rotate the entire line buffer upward.
-            self.raw.rotate(-(positions as isize));
 
             // Swap the fixed lines at the bottom back into position.
             let screen_lines = self.screen_lines() as i32;

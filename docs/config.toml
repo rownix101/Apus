@@ -1,0 +1,4 @@
+# ~/.config/apus/config.toml
+# 删除 theme 这一行即可跟随主题面板上次保存的选择。
+theme = "dusk"
+show_tabs = false

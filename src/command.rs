@@ -1,31 +1,15 @@
-use apus::theme::{THEMES, Theme};
-use std::{env, fs, io, path::PathBuf};
+use apus::{config, theme::Theme};
+use std::{fs, io};
 use winit::keyboard::{Key, NamedKey};
 
-fn path() -> io::Result<PathBuf> {
-    let root = env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|p| p.join(".config"))
-        })
-        .ok_or_else(|| io::Error::other("No config directory"))?;
-    Ok(root.join("apus/theme"))
-}
-
-pub fn load() -> &'static Theme {
-    path()
+pub fn saved() -> Option<String> {
+    config::directory()
         .ok()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|s| Theme::find(s.trim()))
-        .unwrap_or_default()
+        .and_then(|p| fs::read_to_string(p.join("theme")).ok())
 }
 
 pub fn save(theme: &Theme) -> io::Result<()> {
-    let file = path()?;
+    let file = config::directory()?.join("theme");
     fs::create_dir_all(file.parent().unwrap())?;
     let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
     fs::write(&tmp, format!("{}\n", theme.name))?;
@@ -34,18 +18,18 @@ pub fn save(theme: &Theme) -> io::Result<()> {
 
 pub struct Command {
     pub input: String,
-    pub selected: &'static Theme,
+    pub selected: Theme,
     pub error: bool,
 }
 
 pub enum Action {
     Edit,
     Cancel,
-    Apply(&'static Theme),
+    Apply(Theme),
 }
 
 impl Command {
-    pub fn new(theme: &'static Theme) -> Self {
+    pub fn new(theme: Theme) -> Self {
         Self {
             input: String::new(),
             selected: theme,
@@ -70,15 +54,33 @@ impl Command {
                 .map(|c| c.to_ascii_lowercase()),
         );
         self.error = false;
-        if let Some(theme) = self.argument().and_then(Theme::find) {
+        if let Some(theme) = self
+            .argument()
+            .and_then(|name| config::get().find(name).cloned())
+        {
             self.selected = theme;
         }
     }
 
+    pub fn visible<'a>(&self, themes: &'a [Theme], height: u32) -> &'a [Theme] {
+        let count = (height / apus::CELL_HEIGHT).saturating_sub(2).max(1) as usize;
+        let selected = themes
+            .iter()
+            .position(|t| t.name == self.selected.name)
+            .unwrap_or(0);
+        let start = selected / count * count;
+        &themes[start..(start + count).min(themes.len())]
+    }
+
     pub fn cycle(&mut self, reverse: bool) {
-        let n = THEMES.len();
-        let i = THEMES.iter().position(|t| t == self.selected).unwrap();
-        self.selected = &THEMES[(i + if reverse { n - 1 } else { 1 }) % n];
+        let config = config::get();
+        let n = config.themes.len();
+        let i = config
+            .themes
+            .iter()
+            .position(|t| t.name == self.selected.name)
+            .unwrap_or(0);
+        self.selected = config.themes[(i + if reverse { n - 1 } else { 1 }) % n].clone();
         self.input = format!("theme {}", self.selected.name);
         self.error = false;
     }
@@ -90,10 +92,13 @@ impl Command {
             Key::Named(ArrowUp) => self.cycle(true),
             Key::Named(ArrowDown) => self.cycle(false),
             Key::Named(Tab) => {
-                if let Some(theme) = self
-                    .argument()
-                    .and_then(|prefix| THEMES.iter().find(|t| t.name.starts_with(prefix)))
-                {
+                if let Some(theme) = self.argument().and_then(|prefix| {
+                    config::get()
+                        .themes
+                        .iter()
+                        .find(|t| t.name.starts_with(prefix))
+                        .cloned()
+                }) {
                     self.selected = theme;
                 }
                 self.input = format!("theme {}", self.selected.name);
@@ -102,12 +107,15 @@ impl Command {
             Key::Named(Enter) => {
                 let cmd = self.input.trim().trim_start_matches(':').trim();
                 if cmd.is_empty() {
-                    return Action::Apply(self.selected);
+                    return Action::Apply(self.selected.clone());
                 }
                 if matches!(cmd, "theme" | "theme list") {
                     self.input.clear();
                     self.error = false;
-                } else if let Some(theme) = self.argument().and_then(Theme::find) {
+                } else if let Some(theme) = self
+                    .argument()
+                    .and_then(|name| config::get().find(name).cloned())
+                {
                     return Action::Apply(theme);
                 } else {
                     self.error = true;
@@ -128,6 +136,18 @@ impl Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_panel_follows_selected_theme() {
+        let config = config::get();
+        let mut cmd = Command::new(Default::default());
+        cmd.cycle(true);
+        let visible = cmd.visible(&config.themes, 4 * apus::CELL_HEIGHT);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0], cmd.selected);
+        cmd.cycle(false);
+        assert_eq!(cmd.visible(&config.themes, 0)[0], cmd.selected);
+    }
 
     #[test]
     fn preview_complete_and_apply() {

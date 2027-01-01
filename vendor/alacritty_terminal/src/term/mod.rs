@@ -27,6 +27,8 @@ use crate::vte::ansi::{
 };
 
 pub mod cell;
+mod emoji;
+mod row_pool;
 mod shell_wrap;
 pub mod color;
 pub mod search;
@@ -1170,37 +1172,38 @@ impl<T> Term<T> {
         }
         let cell = &row[col];
         let tail = cell.zerowidth().unwrap_or_default();
-        let flag = matches!(cell.c as u32, 0x1f1e6..=0x1f1ff)
-            && matches!(c as u32, 0x1f1e6..=0x1f1ff);
-        if tail.len() >= 32 || !(flag || matches!(c as u32, 0xfe0f | 0x20e3 | 0x1f3fb..=0x1f3ff)
-            || tail.last() == Some(&'\u{200d}')) {
+        if tail.len() >= 32 || !emoji::candidate(cell.c, tail.last().copied(), c) {
             return false;
         }
-        // One base, up to 31 previous scalars and the new continuation.
-        // Avoid growing a String on each step of a joined emoji.
-        let mut bytes = [0u8; 33 * 4];
-        let mut len = 0;
-        for ch in std::iter::once(cell.c).chain(tail.iter().copied()).chain([c]) {
-            len += ch.encode_utf8(&mut bytes[len..]).len();
-        }
-        // Cache only validated continuations. The cursor and width checks
-        // below still run on every hit, including after an edit or a wrap.
+        // Cache the exact scalar sequence so a hit needs no UTF-8 encoding.
+        // Cursor and width checks still run after edits and wraps.
         thread_local! {
-            static VALID: std::cell::RefCell<[Vec<u8>; 64]> =
+            static VALID: std::cell::RefCell<[Vec<char>; 64]> =
                 const { std::cell::RefCell::new([const { Vec::new() }; 64]) };
         }
         let key = (cell.c as usize ^ c as usize ^ (tail.len() * 17)) % 64;
         let valid = VALID.with_borrow_mut(|cache| {
             let slot = &mut cache[key];
-            if slot.as_slice() == &bytes[..len] {
-                return true;
+            if let [first, middle @ .., last] = slot.as_slice() {
+                if *first == cell.c && *last == c && middle == tail {
+                    return true;
+                }
+            }
+
+            // At most one base, 31 previous scalars and the new continuation.
+            let mut bytes = [0u8; 33 * 4];
+            let mut len = 0;
+            for ch in std::iter::once(cell.c).chain(tail.iter().copied()).chain([c]) {
+                len += ch.encode_utf8(&mut bytes[len..]).len();
             }
             let cluster = std::str::from_utf8(&bytes[..len]).unwrap();
             if cluster.graphemes(true).nth(1).is_some() || cluster.width() != 2 {
                 return false;
             }
             slot.clear();
-            slot.extend_from_slice(cluster.as_bytes());
+            slot.push(cell.c);
+            slot.extend_from_slice(tail);
+            slot.push(c);
             true
         });
         if !valid {
@@ -1219,12 +1222,12 @@ impl<T> Term<T> {
 
         // A pair of regional indicators, keycap or VS16 may widen a
         // previously narrow cell. Preserve its style and original contents.
-        let mut lead = self.grid[point.line][col].clone();
-        lead.flags.insert(Flags::WIDE_CHAR);
         if pending_wrap {
             if !self.mode.contains(TermMode::LINE_WRAP) || self.columns() < 2 {
                 return true;
             }
+            let mut lead = self.grid[point.line][col].clone();
+            lead.flags.insert(Flags::WIDE_CHAR);
             self.grid.cursor.template.flags.insert(Flags::LEADING_WIDE_CHAR_SPACER);
             self.write_at_cursor(' ');
             self.grid.cursor.template.flags.remove(Flags::LEADING_WIDE_CHAR_SPACER);
@@ -1233,7 +1236,7 @@ impl<T> Term<T> {
             *self.grid.cursor_cell() = lead;
             self.grid.cursor.point.column += 1;
         } else {
-            self.grid[point.line][col] = lead;
+            self.grid[point.line][col].flags.insert(Flags::WIDE_CHAR);
             if self.mode.contains(TermMode::INSERT) {
                 let last = self.last_column().0;
                 let cells = &mut self.grid[point.line][..];
@@ -1252,6 +1255,15 @@ impl<T> Term<T> {
             self.grid.cursor.input_needs_wrap = true;
         }
         true
+    }
+
+    #[inline]
+    fn can_batch_input(&self) -> bool {
+        !self.shell_editing()
+            && self.shell_inside.is_none()
+            && !self.mode.contains(TermMode::INSERT)
+            && matches!(self.grid.cursor.charsets[self.active_charset], StandardCharset::Ascii)
+            && self.grid.cursor.template.extra.is_none()
     }
 
     /// Write `c` to the cell at the cursor position.
@@ -1331,7 +1343,188 @@ impl<T> Dimensions for Term<T> {
     }
 }
 
+// Classify ordinary text with a single lookup. Use the same width data as
+// scalar input, keeping controls and combining marks on the scalar path.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum InputKind {
+    Scalar,
+    Narrow = 1,
+    Wide = 2,
+    Join,
+    Regional,
+}
+
+impl InputKind {
+    #[inline]
+    fn classify(c: char) -> Self {
+        match c as u32 {
+            0x200d | 0xfe0f | 0x20e3 | 0x1f3fb..=0x1f3ff => Self::Join,
+            0x1f1e6..=0x1f1ff => Self::Regional,
+            _ => match c.width() {
+                Some(1) => Self::Narrow,
+                Some(2) => Self::Wide,
+                _ => Self::Scalar,
+            },
+        }
+    }
+}
+
+// Share one 128 KiB table for the basic and supplementary multilingual
+// planes. Higher planes use the same classifier directly.
+static INPUT_KINDS: std::sync::LazyLock<Box<[InputKind]>> = std::sync::LazyLock::new(|| {
+    (0..0x20000)
+        .map(|n| char::from_u32(n).map_or(InputKind::Scalar, InputKind::classify))
+        .collect()
+});
+
 impl<T: EventListener> Handler for Term<T> {
+    fn input_text(&mut self, text: &str) {
+        if !self.can_batch_input() {
+            for c in text.chars() {
+                self.input(c);
+            }
+            return;
+        }
+
+        let kinds = INPUT_KINDS.as_ref();
+        let template = &self.grid.cursor.template;
+        let (fg, bg, flags) = (template.fg, template.bg, template.flags);
+        let columns = self.columns();
+        let mut chars = text.chars();
+        while let Some(first) = chars.next() {
+            let point = self.grid.cursor.point;
+            let pending_wrap = self.grid.cursor.input_needs_wrap;
+            let row = &mut self.grid[point.line];
+            // A previous read may have ended in a joiner. Its tail lives in
+            // the previous cell or, for a wide glyph, one cell further back.
+            let possible_join = first as u32 >= 0x2000 && point.column != 0
+                && (row[point.column - 1].extra.is_some()
+                    || (point.column >= 2 && row[point.column - 2].extra.is_some()));
+            if pending_wrap || point.column.0 < row.occ || possible_join {
+                self.input(first);
+                continue;
+            }
+
+            // As in input_ascii, the untouched suffix has uniform style.
+            let same_style = flags.is_empty() && fg == Color::Named(NamedColor::Foreground)
+                && row[point.column].bg == bg;
+            let mut col = point.column;
+            let mut next = Some(first);
+            while let Some(c) = next {
+                // Only compose with a base written in this run. A prior PTY
+                // read or an edit may require scalar cursor and wrap handling.
+                let kind = kinds.get(c as usize).copied()
+                    .unwrap_or_else(|| InputKind::classify(c));
+                let width = match kind {
+                    InputKind::Narrow | InputKind::Wide => kind as usize,
+                    InputKind::Scalar => break,
+                    InputKind::Regional
+                        if col == 0 || (col > point.column && !emoji::regional(row[col - 1].c)) => 1,
+                    InputKind::Join | InputKind::Regional => {
+                        if col == point.column {
+                            break;
+                        }
+                        let offset = text.len() - chars.as_str().len() - c.len_utf8();
+                        let Some((lead, remaining)) = emoji::join(row, col, text, offset) else {
+                            break;
+                        };
+                        col = lead + 2;
+                        self.damage.damage_line(point.line.0 as usize, lead.0, col.0.min(columns - 1));
+                        chars = remaining.chars();
+                        next = chars.next();
+                        continue;
+                    },
+                };
+                if col.0 + width > columns {
+                    break;
+                }
+
+                let cell = &mut row[col];
+                cell.c = c;
+                if !same_style {
+                    cell.fg = fg;
+                    cell.bg = bg;
+                    cell.flags = flags;
+                }
+                col += 1;
+                if width == 2 {
+                    cell.flags.insert(Flags::WIDE_CHAR);
+                    let spacer = &mut row[col];
+                    if !same_style {
+                        spacer.fg = fg;
+                        spacer.bg = bg;
+                    }
+                    spacer.flags = flags | Flags::WIDE_CHAR_SPACER;
+                    col += 1;
+                }
+                next = chars.next();
+            }
+
+            self.readline_clear = None;
+            self.grid.cursor.input_needs_wrap = col == columns;
+            self.grid.cursor.point.column = col.min(self.last_column());
+            if let Some(c) = next {
+                self.input(c);
+            }
+        }
+    }
+
+    fn input_ascii(&mut self, mut bytes: &[u8]) {
+        // Leave shell column accounting, insertion, DEC graphics and extended
+        // attributes to the per-character path.
+        if self.can_batch_input() {
+            let template = &self.grid.cursor.template;
+            let (fg, bg, flags) = (template.fg, template.bg, template.flags);
+            let columns = self.columns();
+            while !bytes.is_empty() {
+                if self.grid.cursor.input_needs_wrap {
+                    if !self.mode.contains(TermMode::LINE_WRAP) {
+                        break;
+                    }
+                    self.wrapline();
+                }
+
+                let point = self.grid.cursor.point;
+                let count = bytes.len().min(columns - point.column.0);
+                let end = point.column + count;
+                let row = &mut self.grid[point.line];
+                // Beyond occ the row is still blank, as on a newly scrolled line.
+                // Only overwrites can hit a wide glyph and affect its other half.
+                let overwrite = point.column.0 < row.occ;
+                // Reset leaves the untouched suffix uniformly styled. For
+                // matching output only the character changes, even after EL.
+                let same_style = !overwrite && flags.is_empty()
+                    && fg == Color::Named(NamedColor::Foreground)
+                    && bg == row[point.column].bg;
+                let cells = &mut row[point.column..end];
+                if overwrite && cells.iter().any(|cell| {
+                    cell.flags.intersects(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER)
+                }) {
+                    break;
+                }
+
+                self.readline_clear = None;
+                if same_style {
+                    for (cell, &byte) in cells.iter_mut().zip(bytes) {
+                        cell.c = byte as char;
+                    }
+                } else {
+                    for (cell, &byte) in cells.iter_mut().zip(bytes) {
+                        *cell = Cell { c: byte as char, fg, bg, flags, extra: None };
+                    }
+                }
+                self.grid.cursor.input_needs_wrap = end == columns;
+                self.grid.cursor.point.column = end.min(self.last_column());
+                bytes = &bytes[count..];
+            }
+        }
+
+        for &byte in bytes {
+            self.input(byte as char);
+        }
+    }
+
     /// A character to be displayed.
     #[inline(never)]
     fn input(&mut self, c: char) {
@@ -1963,8 +2156,12 @@ impl<T: EventListener> Handler for Term<T> {
         self.damage.damage_line(point.line.0 as usize, left.0, right.0 - 1);
 
         let row = &mut self.grid[point.line];
-        for cell in &mut row[left..right] {
-            *cell = bg.into();
+        if left == 0 && right.0 == row.len() {
+            row.reset(&Cell::from(bg));
+        } else {
+            for cell in &mut row[left..right] {
+                *cell = bg.into();
+            }
         }
 
         let range = self.grid.cursor.point.line..=self.grid.cursor.point.line;

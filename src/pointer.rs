@@ -1,4 +1,5 @@
-use alacritty_terminal::term::TermMode;
+use alacritty_terminal::{selection::SelectionType, term::TermMode};
+use std::time::{Duration, Instant};
 
 use winit::{
     dpi::PhysicalPosition,
@@ -62,7 +63,10 @@ impl Context {
 pub enum Action {
     Send(Vec<u8>),
     History(MouseScrollDelta),
-    Select { position: Position, start: bool },
+    Select {
+        position: Position,
+        start: Option<SelectionType>,
+    },
     Ignore,
 }
 
@@ -71,6 +75,7 @@ pub struct Pointer {
     cursor: Option<Position>,
     pressed: Option<u8>,
     selecting: bool,
+    last_click: Option<(Instant, Position, SelectionType)>,
     finger: Option<Finger>,
     remainder: f64,
     route: Option<(bool, bool)>,
@@ -88,10 +93,15 @@ impl Pointer {
     }
     pub fn moved(&mut self, ctx: Context, p: Position) -> Action {
         let prev = self.cursor.replace(p);
+        if self.last_click.is_some_and(|(_, origin, _)| {
+            ctx.cell(origin) != ctx.cell(p) || (origin.x - p.x).hypot(origin.y - p.y) > 5.
+        }) {
+            self.last_click = None;
+        }
         if self.selecting {
             return Action::Select {
                 position: p,
-                start: false,
+                start: None,
             };
         }
         let motion = ctx.mode.contains(TermMode::MOUSE_MOTION)
@@ -103,9 +113,16 @@ impl Pointer {
     }
 
     pub fn button(&mut self, ctx: Context, button: MouseButton, down: bool) -> Action {
+        self.button_at(ctx, button, down, Instant::now())
+    }
+
+    fn button_at(&mut self, ctx: Context, button: MouseButton, down: bool, now: Instant) -> Action {
         let Some(p) = self.cursor else {
             return Action::Ignore;
         };
+        if down && (button != MouseButton::Left || ctx.reports()) {
+            self.last_click = None;
+        }
         let code = match button {
             MouseButton::Left => 0,
             MouseButton::Middle => 1,
@@ -114,10 +131,21 @@ impl Pointer {
         };
         if button == MouseButton::Left {
             if down && !ctx.reports() {
+                let previous = self.last_click.take().filter(|(time, origin, _)| {
+                    !self.selecting
+                        && now.duration_since(*time) <= Duration::from_millis(400)
+                        && ctx.cell(*origin) == ctx.cell(p)
+                });
+                let kind = match previous {
+                    Some((_, _, SelectionType::Simple)) => SelectionType::Semantic,
+                    Some((_, _, SelectionType::Semantic)) => SelectionType::Lines,
+                    _ => SelectionType::Simple,
+                };
+                self.last_click = Some((now, p, kind));
                 self.selecting = true;
                 return Action::Select {
                     position: p,
-                    start: true,
+                    start: Some(kind),
                 };
             }
             if !down && self.selecting {
@@ -150,6 +178,7 @@ impl Pointer {
     }
 
     fn scroll(&mut self, ctx: Context, delta: MouseScrollDelta, p: Position) -> Action {
+        self.last_click = None;
         let mouse = ctx.reports();
         let arrows = !mouse
             && !ctx.mods.shift_key()
@@ -314,6 +343,57 @@ mod tests {
     }
 
     #[test]
+    fn multi_click_selects_words_then_lines_and_keeps_mouse_reporting() {
+        let mut ptr = Pointer::default();
+        let mut ctx = tui();
+        let position = Position::new(12., 24.);
+        ptr.locate(position);
+        let start = Instant::now();
+        let click = |ptr: &mut Pointer, ctx, ms| {
+            let now = start + Duration::from_millis(ms);
+            let action = ptr.button_at(ctx, MouseButton::Left, true, now);
+            ptr.button_at(ctx, MouseButton::Left, false, now);
+            action
+        };
+        assert_eq!(click(&mut ptr, ctx, 0), sent(b"\x1b[<0;2;2M"));
+        assert_eq!(click(&mut ptr, ctx, 50), sent(b"\x1b[<0;2;2M"));
+        ctx.mods = ModifiersState::SHIFT;
+        let simple = Action::Select {
+            position,
+            start: Some(SelectionType::Simple),
+        };
+        assert_eq!(click(&mut ptr, ctx, 100), simple);
+        assert_eq!(
+            click(&mut ptr, ctx, 250),
+            Action::Select {
+                position,
+                start: Some(SelectionType::Semantic)
+            }
+        );
+        let line = Action::Select {
+            position,
+            start: Some(SelectionType::Lines),
+        };
+        assert_eq!(click(&mut ptr, ctx, 270), line);
+        ctx.mode = TermMode::default();
+        ctx.mods = ModifiersState::empty();
+        assert_eq!(click(&mut ptr, ctx, 300), simple);
+        assert_eq!(click(&mut ptr, ctx, 800), simple);
+        ptr.moved(ctx, Position::new(40., 24.));
+        ptr.moved(ctx, position);
+        assert_eq!(click(&mut ptr, ctx, 900), simple);
+        assert_eq!(
+            click(&mut ptr, ctx, 1000),
+            Action::Select {
+                position,
+                start: Some(SelectionType::Semantic)
+            }
+        );
+        assert_eq!(click(&mut ptr, ctx, 1100), line);
+        assert_eq!(click(&mut ptr, ctx, 1200), simple);
+    }
+
+    #[test]
     fn shift_drag_stays_local_until_release() {
         let mut ptr = Pointer::default();
         let mut ctx = tui();
@@ -325,7 +405,7 @@ mod tests {
             ptr.button(ctx, MouseButton::Left, true),
             Action::Select {
                 position,
-                start: true
+                start: Some(SelectionType::Simple)
             }
         );
         ctx.mods = ModifiersState::empty();
@@ -334,7 +414,7 @@ mod tests {
             ptr.moved(ctx, position),
             Action::Select {
                 position,
-                start: false
+                start: None
             }
         );
         assert_eq!(ptr.button(ctx, MouseButton::Left, false), Action::Ignore);

@@ -1,4 +1,3 @@
-use std::cmp::max;
 use std::mem;
 use std::mem::MaybeUninit;
 use std::ops::{Index, IndexMut};
@@ -121,20 +120,119 @@ impl<T> Storage<T> {
         self.inner.truncate(self.len);
     }
 
-    /// Dynamically grow the storage buffer at runtime.
+    /// Reserve ring slots in batches, without allocating cells for spare rows.
+    /// Scrolling fills the incoming rows after rotation, at the opposite end
+    /// from rows exposed by a resize.
     #[inline]
-    pub fn initialize(&mut self, additional_rows: usize, columns: usize)
+    fn reserve_lines(&mut self, additional_rows: usize, remaining: usize)
     where
         T: Default,
     {
         if self.len + additional_rows > self.inner.len() {
             self.rezero();
-
-            let realloc_size = self.inner.len() + max(additional_rows, MAX_CACHE_SIZE);
-            self.inner.resize_with(realloc_size, || Row::new(columns));
+            let size = self.len + additional_rows.max(remaining.min(MAX_CACHE_SIZE));
+            self.inner.resize_with(size, Row::default);
         }
 
         self.len += additional_rows;
+    }
+
+    /// Common case: a single new line with a spare ring slot. A freshly
+    /// supplied row already has the default background. Avoid fetching its
+    /// last cell from the worker's cache just to rediscover that fact.
+    #[inline]
+    pub fn try_grow_one<D>(&mut self, columns: usize, template: &T) -> bool
+    where
+        T: super::GridCell + Default + super::ResetDiscriminant<D>,
+        D: PartialEq,
+    {
+        if self.len == self.inner.len() {
+            return false;
+        }
+        self.len += 1;
+        self.rotate_up(1);
+        let row = &mut self.inner[self.zero];
+        if row.len() == 0 {
+            *row = T::blank_row(columns);
+            if template.discriminant() == T::default().discriminant() {
+                return true;
+            }
+        }
+        row.reset(template);
+        true
+    }
+
+    /// All new rows enter at the bottom before fixed lines are swapped back.
+    #[inline(never)]
+    pub fn grow_history(&mut self, positions: usize, remaining: usize, columns: usize)
+    where
+        T: super::GridCell + Default,
+    {
+        self.reserve_lines(positions.min(remaining), remaining);
+        self.rotate_up(positions);
+        let bottom = self.visible_lines;
+        for line in bottom - positions..bottom {
+            let row = &mut self[Line(line as i32)];
+            if row.len() == 0 {
+                *row = T::blank_row(columns);
+            }
+        }
+        // A smaller viewport can leave spare slots beyond the history limit.
+        // Full rings must only rotate initialized rows.
+        if positions >= remaining && self.inner.len() > self.len {
+            self.truncate();
+        }
+    }
+
+    #[inline]
+    pub fn rotate_up(&mut self, count: usize) {
+        debug_assert!(count <= self.inner.len());
+        self.zero = if self.zero >= count {
+            self.zero - count
+        } else {
+            self.inner.len() - (count - self.zero)
+        };
+    }
+
+    /// Recycle the oldest row directly for the common single-line scroll.
+    #[inline]
+    pub fn recycle_bottom(&mut self) -> &mut Row<T> {
+        self.rotate_up(1);
+        // Row::reset reads the final cell to check its background. Hide the
+        // cache miss when a long history spans many independent allocations.
+        #[cfg(target_arch = "x86_64")]
+        if self.zero >= 8 && self.inner.len() > 128 {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            let next = &self.inner[self.zero - 8];
+            if let Some(cell) = next.last() {
+                // SAFETY: x86_64 includes SSE and all addresses are in this live row.
+                unsafe {
+                    _mm_prefetch((cell as *const T).cast(), _MM_HINT_T0);
+                    // Bound prefetch traffic even for very wide terminals.
+                    let bytes = next.occ.min(next.len()) * size_of::<T>();
+                    let start = next[..].as_ptr().cast::<i8>();
+                    for offset in (0..bytes.min(512)).step_by(64) {
+                        _mm_prefetch(start.add(offset), _MM_HINT_T0);
+                    }
+                }
+            }
+        }
+        &mut self.inner[self.zero]
+    }
+
+    /// Growing the viewport exposes rows at the history end without scrolling.
+    pub fn initialize(&mut self, additional_rows: usize, columns: usize)
+    where
+        T: Default,
+    {
+        self.reserve_lines(additional_rows, additional_rows);
+        let first = self.visible_lines as i32 - self.len as i32;
+        for line in first..first + additional_rows as i32 {
+            let row = &mut self[Line(line)];
+            if row.len() == 0 {
+                *row = Row::new(columns);
+            }
+        }
     }
 
     #[inline]
@@ -344,8 +442,6 @@ mod tests {
     ///   1: 1
     ///   2: -
     ///   3: \0
-    ///   ...
-    ///   MAX_CACHE_SIZE: \0
     #[test]
     fn grow_after_zero() {
         // Setup storage area.
@@ -366,7 +462,7 @@ mod tests {
             visible_lines: 4,
             len: 4,
         };
-        expected.inner.append(&mut vec![filled_row('\0'); MAX_CACHE_SIZE]);
+        expected.inner.push(filled_row('\0'));
 
         assert_eq!(storage.visible_lines, expected.visible_lines);
         assert_eq!(storage.inner, expected.inner);
@@ -385,8 +481,6 @@ mod tests {
     ///   1: 1
     ///   2: -
     ///   3: \0
-    ///   ...
-    ///   MAX_CACHE_SIZE: \0
     #[test]
     fn grow_before_zero() {
         // Setup storage area.
@@ -407,7 +501,7 @@ mod tests {
             visible_lines: 4,
             len: 4,
         };
-        expected.inner.append(&mut vec![filled_row('\0'); MAX_CACHE_SIZE]);
+        expected.inner.push(filled_row('\0'));
 
         assert_eq!(storage.visible_lines, expected.visible_lines);
         assert_eq!(storage.inner, expected.inner);
@@ -738,13 +832,20 @@ mod tests {
             filled_row('4'),
             filled_row('5'),
         ];
-        let expected_init_size = std::cmp::max(init_size, MAX_CACHE_SIZE);
-        expected_inner.append(&mut vec![filled_row('\0'); expected_init_size]);
+        expected_inner.resize_with(6 + init_size, || filled_row('\0'));
         let expected_storage = Storage { inner: expected_inner, zero: 0, visible_lines: 0, len: 9 };
 
         assert_eq!(storage.len, expected_storage.len);
         assert_eq!(storage.zero, expected_storage.zero);
         assert_eq!(storage.inner, expected_storage.inner);
+    }
+
+    #[test]
+    fn spare_scroll_slots_do_not_allocate_cells() {
+        let mut storage = Storage::<char>::with_capacity(30, 100);
+        storage.reserve_lines(1, 10_000);
+        assert_eq!(storage.inner.len(), 30 + MAX_CACHE_SIZE);
+        assert_eq!(storage.inner.iter().map(Row::len).sum::<usize>(), 30 * 100);
     }
 
     #[test]

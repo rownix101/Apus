@@ -89,7 +89,7 @@ fn scroll_down() {
 #[test]
 fn scroll_down_with_history() {
     let mut grid = Grid::<usize>::new(10, 1, 1);
-    grid.increase_scroll_limit(1);
+    grid.scroll_up::<usize>(&(Line(0)..Line(10)), 1);
     for i in 0..10 {
         grid[Line(i as i32)][Column(0)] = i;
     }
@@ -387,4 +387,85 @@ fn wrap_cell(c: char) -> Cell {
     let mut cell = cell(c);
     cell.flags.insert(Flags::WRAPLINE);
     cell
+}
+
+#[test]
+fn scroll_with_spare_slots_and_fixed_bottom() {
+    let mut grid = Grid::<usize>::new(6, 3, 3);
+    for i in 0..6 {
+        grid[Line(i)][Column(0)] = i as usize + 1;
+    }
+    grid.cursor.template = 42;
+    for _ in 0..5 {
+        grid.scroll_up::<usize>(&(Line(0)..Line(4)), 2);
+        for line in grid.topmost_line().0..6 {
+            assert_eq!(grid[Line(line)].len(), 3);
+        }
+        assert_eq!(grid[Line(2)][Column(2)], 42);
+        assert_eq!(grid[Line(3)][Column(0)], 42);
+        assert_eq!(grid[Line(4)][Column(0)], 5);
+        assert_eq!(grid[Line(5)][Column(0)], 6);
+    }
+    grid.update_history(0);
+    grid.scroll_down::<usize>(&(Line(0)..Line(6)), 2);
+    assert_eq!(grid[Line(0)][Column(2)], 42);
+}
+
+#[test]
+fn history_wrap_and_resize_keep_all_live_rows_initialized() {
+    let mut grid = Grid::<Cell>::new(4, 10, 10000);
+    for n in 0..10020 {
+        grid[Line(0)][Column(0)].c = char::from_u32(0x4e00 + n).unwrap();
+        grid.scroll_up::<crate::vte::ansi::Color>(&(Line(0)..Line(4)), 1);
+    }
+    for i in 1..=10000 {
+        assert_eq!(grid[Line(-i)][Column(0)].c as i32, 0x4e00 + 10020 - i);
+    }
+    grid.clear_history();
+    grid.scroll_up::<crate::vte::ansi::Color>(&(Line(0)..Line(4)), 2);
+    for (rows, cols) in [(10, 10), (3, 10), (8, 12), (5, 7)] {
+        grid.resize::<crate::vte::ansi::Color>(true, rows, cols);
+        for i in grid.topmost_line().0..rows as i32 {
+            assert_eq!(grid[Line(i)].len(), cols);
+        }
+    }
+}
+
+#[test]
+fn shrinking_viewport_before_history_fills_does_not_expose_spare_slots() {
+    let mut grid = Grid::<usize>::new(10, 2, 20);
+    grid.scroll_up::<usize>(&(Line(0)..Line(10)), 1);
+    grid.resize::<usize>(false, 4, 2);
+    for _ in 0..80 {
+        grid.scroll_up::<usize>(&(Line(0)..Line(4)), 1);
+        assert_eq!(grid[Line(3)].len(), 2);
+    }
+    grid.update_history(0);
+    grid.resize::<usize>(false, 15, 2);
+    for _ in 0..30 {
+        grid.scroll_up::<usize>(&(Line(0)..Line(15)), 1);
+        assert_eq!(grid[Line(14)].len(), 2);
+    }
+}
+
+#[test]
+fn single_line_growth_resets_custom_background_and_reused_content() {
+    let mut grid = Grid::<usize>::new(3, 4, 8);
+    let screen = Line(0)..Line(3);
+    grid.scroll_up::<usize>(&screen, 1);
+    grid.cursor.template = 42;
+    grid.scroll_up::<usize>(&screen, 1);
+    assert_eq!(&grid[Line(2)][..], &[42; 4]);
+    grid.cursor.template = 0;
+    grid.scroll_up::<usize>(&screen, 1);
+    assert_eq!(&grid[Line(2)][..], &[0; 4]);
+    for i in 0..8 {
+        grid[Line(2)][Column(0)] = i + 1;
+        grid.scroll_up::<usize>(&screen, 1);
+    }
+    grid.clear_history();
+    for _ in 0..8 {
+        grid.scroll_up::<usize>(&screen, 1);
+        assert_eq!(&grid[Line(2)][..], &[0; 4]);
+    }
 }

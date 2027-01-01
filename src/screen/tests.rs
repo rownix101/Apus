@@ -42,6 +42,19 @@ fn wide_and_truecolor() {
 }
 
 #[test]
+fn pane_focus_repaints_cursor_without_terminal_output() {
+    let mut term = Term::new(Default::default(), &TermSize::new(10, 3), VoidListener);
+    let mut motion = Motion::default();
+    let mut screen = Screen::default();
+    for hidden in [false, true, false] {
+        motion.hide_cursor = hidden;
+        screen.capture(&mut term, &mut motion, Instant::now());
+        assert_eq!(screen.view.cursor.is_none(), hidden);
+        assert!(screen.reset || !screen.rects.is_empty());
+    }
+}
+
+#[test]
 fn partial_updates_and_cursor_only_ticks() {
     let mut term = Term::new(Default::default(), &TermSize::new(100, 30), VoidListener);
     let mut parser: Processor = Default::default();
@@ -245,6 +258,59 @@ fn theme_change_repaints_clean_cells_and_cancels_old_fades() {
     assert_eq!(motion.pending_page().unwrap()[0][2], t.bg);
     screen.capture(&mut term, &mut motion, now);
     assert!(!screen.reset);
+}
+
+#[test]
+fn word_selection_highlights_and_copies_without_dragging() {
+    use alacritty_terminal::{
+        index::{Column, Point, Side},
+        selection::{Selection, SelectionType},
+    };
+
+    let mut term = Term::new(Default::default(), &TermSize::new(24, 2), VoidListener);
+    let mut parser: Processor = Default::default();
+    parser.advance(&mut term, "a apus.toml 中文 b".as_bytes());
+    let mut motion = Motion::default();
+    let mut screen = Screen::default();
+    let now = Instant::now();
+    screen.capture(&mut term, &mut motion, now);
+    for (column, expected, span) in [(5, "apus.toml", 2..11), (13, "中文", 12..16)] {
+        term.selection = Some(Selection::new(
+            SelectionType::Semantic,
+            Point::new(Line(0), Column(column)),
+            Side::Right,
+        ));
+        assert_eq!(term.selection_to_string().as_deref(), Some(expected));
+        screen.capture(&mut term, &mut motion, now);
+        for (i, word) in screen.raw[..24].iter().enumerate() {
+            assert_eq!(word[2] == motion.theme.accent, span.contains(&i));
+        }
+    }
+}
+
+#[test]
+fn line_selection_includes_soft_wraps_and_extends_by_line() {
+    use alacritty_terminal::{
+        index::{Column, Point, Side},
+        selection::{Selection, SelectionType},
+    };
+    let mut term = Term::new(Default::default(), &TermSize::new(6, 5), VoidListener);
+    let mut parser: Processor = Default::default();
+    parser.advance(&mut term, b"first\r\nabcdefgh\r\nlast");
+    term.selection = Some(Selection::new(
+        SelectionType::Lines,
+        Point::new(Line(2), Column(1)),
+        Side::Right,
+    ));
+    assert_eq!(term.selection_to_string().as_deref(), Some("abcdefgh\n"));
+    term.selection
+        .as_mut()
+        .unwrap()
+        .update(Point::new(Line(3), Column(2)), Side::Left);
+    assert_eq!(
+        term.selection_to_string().as_deref(),
+        Some("abcdefgh\nlast\n")
+    );
 }
 
 #[test]

@@ -30,6 +30,17 @@ pub struct Gpu {
 }
 
 impl Gpu {
+    pub fn reload_fonts(&mut self) {
+        if let Some(p) = &mut self.pipeline {
+            p.finish();
+        }
+        self.invalidate_terminals();
+        self.labels = Renderer::new(&self.device, &self.queue, self.config.format, Mode::Full);
+    }
+
+    pub fn invalidate_terminals(&mut self) {
+        self.renderers.clear();
+    }
     pub fn lost(&self) -> bool {
         self.lost.load(Ordering::Acquire)
     }
@@ -168,17 +179,13 @@ impl Gpu {
         let now = std::time::Instant::now();
         for pane in panes {
             let s = sessions.get_mut(&pane.id).unwrap();
-            let renderer = self.renderers.entry(pane.id).or_insert_with(|| {
-                Renderer::with_cell(
-                    &self.device,
-                    &self.queue,
-                    self.config.format,
-                    self.mode,
-                    s.size.2,
-                )
-            });
+            let renderer = self
+                .renderers
+                .entry(pane.id)
+                .or_insert_with(|| self.labels.for_pane(&self.queue, self.mode, s.size.2));
             let wakeups = s.wakeups.swap(0, Ordering::Relaxed);
             s.motion.set_theme(labels.theme);
+            s.motion.hide_cursor = pane.id != labels.focus;
             renderer.capture(&mut *s.term.lock(), &mut s.motion, now);
             renderer.prepare();
             if self.stats {
@@ -209,19 +216,54 @@ impl Gpu {
             labels.cols,
             &labels.lines,
             &labels.cells,
-            labels.theme.bg,
+            labels.gutter,
         );
+        self.labels
+            .decorate(&mut encoder, &frame.texture, &labels.decorations);
         for (i, pane) in panes.iter().enumerate() {
             let renderer = self.renderers.get_mut(&pane.id).unwrap();
-            let stats = renderer.encode_area(&mut encoder, &frame.texture, pane.body);
+            let stats = renderer.encode_area(&mut encoder, &frame.texture, pane.content);
             threaded |= Pipeline::worthwhile(&stats);
             if self.stats {
                 let wakeups = counts[i];
                 eprintln!(
                     "Apus {}x{} wakeups={wakeups} {stats:?}",
-                    pane.body.width, pane.body.height
+                    pane.content.width, pane.content.height
                 );
             }
+        }
+        if let Some(r) = labels.split_preview {
+            use apus::{
+                Decoration::{Fill, Tint},
+                Rect,
+            };
+            let color = labels.theme.accent;
+            let n = 2.min(r.width / 2).min(r.height / 2);
+            self.labels.decorate(
+                &mut encoder,
+                &frame.texture,
+                &[
+                    Tint(r, color),
+                    Fill(Rect { height: n, ..r }, color),
+                    Fill(
+                        Rect {
+                            y: r.y + r.height - n,
+                            height: n,
+                            ..r
+                        },
+                        color,
+                    ),
+                    Fill(Rect { width: n, ..r }, color),
+                    Fill(
+                        Rect {
+                            x: r.x + r.width - n,
+                            width: n,
+                            ..r
+                        },
+                        color,
+                    ),
+                ],
+            );
         }
         if labels.overlay > 0 {
             self.labels.overlay_labels(

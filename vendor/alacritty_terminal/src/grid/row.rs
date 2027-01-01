@@ -62,6 +62,9 @@ impl<T: Default> Row<T> {
             return;
         }
 
+        // A blank suffix with a non-default background must be reset too
+        // when the new default cells change the last cell's discriminant.
+        self.occ = self.inner.len();
         self.inner.resize_with(columns, T::default);
     }
 
