@@ -10,15 +10,16 @@ import tempfile
 import time
 
 
-def launch(binary, root):
-    env = dict(os.environ, XDG_CONFIG_HOME=str(root), WAYLAND_DEBUG="client")
+def launch(binary, root, *, options=(), environ=None):
+    env = dict(os.environ if environ is None else environ,
+               XDG_CONFIG_HOME=str(root), WAYLAND_DEBUG="client")
     env.pop("APUS_BACKEND", None)
     surface = None
     attached = False
     elapsed = None
     start = time.perf_counter()
     with subprocess.Popen(
-        [binary, "/bin/sleep", "0.1"], env=env, stderr=subprocess.PIPE
+        [binary, *options, "/bin/sleep", "0.1"], env=env, stderr=subprocess.PIPE
     ) as proc:
         for line in proc.stderr:
             if elapsed is not None:

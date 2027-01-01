@@ -2,11 +2,15 @@
 
 # Apus
 
-**English** · [简体中文](docs/i18n/README.zh-CN.md) · [繁體中文](docs/i18n/README.zh-TW.md) · [日本語](docs/i18n/README.ja.md) · [한국어](docs/i18n/README.ko.md) · [Español](docs/i18n/README.es.md) · [Français](docs/i18n/README.fr.md) · [Deutsch](docs/i18n/README.de.md) · [Português (Brasil)](docs/i18n/README.pt-BR.md) · [Русский](docs/i18n/README.ru.md)
+**English** · [简体中文](docs/i18n/README.zh-CN.md) · [Español](docs/i18n/README.es.md)
 
-Apus is a Linux terminal emulator prototype built with Rust and wgpu. It requires a Vulkan-capable graphics environment, Fontconfig (`libfontconfig.so.1`) and a monospace font. We recommend Noto Sans CJK for Chinese text and Noto Color Emoji for color emoji.
+Apus is a GPU-accelerated Linux terminal emulator built with Rust and wgpu. It supports Wayland and XWayland, tabs, split panes, multilingual text and inline images.
+
+[Installation](#installation) · [Benchmarks](#benchmarks) · [Current limitations](#current-limitations)
 
 ## Installation
+
+Apus is still a prototype. It requires a Vulkan-capable graphics environment, Fontconfig (`libfontconfig.so.1`) and a monospace font. We recommend Noto Sans CJK for Chinese text and Noto Color Emoji for color emoji.
 
 Download the package for your distribution from [GitHub Releases](https://github.com/rownix101/Apus/releases/latest). Run `uname -m` to check your architecture. For `x86_64`, choose `amd64`. For `aarch64`, choose `arm64`. Run the matching command in a directory containing only the selected package.
 
@@ -157,11 +161,11 @@ On Wayland, cross-window dragging uses compositor-provided local coordinates. Li
 3. `font.rs` shares parsed fonts. Up to 4 Rayon workers expand large batches of new glyph outlines in parallel. Atlas slots are assigned in first-seen order. Cache misses upload in batches.
 4. The tab bar and panes in a window share a glyph rasterization compute pipeline but keep separate atlases. `raster.wgsl` finds intersecting edges per glyph scanline and computes nonzero winding fills with 4×4 subpixel sampling. Coverage resides in a GPU storage buffer with slot 0 empty. At the default size, the atlas grows from 128 to 8192 slots of 20×22 pixels, one byte per pixel, up to about 3.44 MiB. Color bitmaps are allocated separately.
 5. `screen.rs` checks repeated cells in groups of 8 on x86-64 with AVX2 or ARM64 with NEON. Identical adjacent groups are packed once. A 512-entry direct-mapped glyph cache skips hash lookups on hits. Updates under 32 cells and unsupported CPUs use a scalar path. `gpu.rs` merges adjacent grid updates. Each 8-byte GPU cell stores a glyph ID, two true colors and style bits. For scattered updates, `scatter.wgsl` writes multiple patches from one upload to the grid in parallel.
-6. `display.wgsl` redraws changed regions in a persistent texture. The GPU copies visible rows to the current window image. Full-screen changes and page crossfades draw a full frame directly. Normal display needs no GPU readback.
+6. `display.wgsl` redraws changed regions in a persistent texture. The GPU copies visible rows to the current window image. Full-screen changes and page crossfades draw a full frame directly. For small edits and cached image moves, Apus can reuse rendered pixels via XWayland copies or synchronized Wayland subsurfaces. It can read back glyphs and images asynchronously to prepare these caches. Set `APUS_X11_BLIT=0` or `APUS_WAYLAND_LAYERS=0` to disable the respective path.
 
 ## Asynchronous CPU and GPU pipeline
 
-With the default `APUS_PIPELINE=auto`, a dedicated thread handles submission and presentation when any pane uploads at least 128 grid bytes or adds at least 16 glyphs. The main thread can process events, capture the next frame and prepare glyphs. It submits smaller updates directly. `APUS_PIPELINE=0` disables the thread and `APUS_PIPELINE=1` forces it for every frame. Thread creation failure triggers automatic fallback.
+With the default `APUS_PIPELINE=auto`, a dedicated thread handles submission and presentation when any pane uploads at least 128 grid bytes or adds at least 16 glyphs. The main thread can process events, capture the next frame and prepare glyphs. It submits smaller updates directly. `APUS_PIPELINE=0` disables the thread and `APUS_PIPELINE=1` forces it for every Vulkan frame. Thread creation failure triggers automatic fallback.
 
 Each window has at most one frame awaiting the worker’s submission and presentation calls. Apus collects the previous submission before writing GPU buffers for the next frame, reconfiguring the swap chain or closing the window. Normal drawing never waits for an idle GPU.
 
@@ -177,28 +181,82 @@ Each terminal keeps 10,000 lines by default. Scrolling typically reserves row in
 
 ## Benchmarks
 
-### Apus and kitty measurements
+On this machine, Apus had the highest median PTY throughput in all nine workloads. It processed continuous Chinese at **411.3 MiB/s** and mixed languages at **407.7 MiB/s**, ahead of Ghostty by 2.8% and 7.1% respectively. Each median covers 24 samples. Small differences varied between runs.
 
-| Test | Apus | kitty |
-| --- | ---: | ---: |
-| Startup to first content submission in the main window | 72.70 ms | 136.74 ms |
-| XWayland keypress to background color change (P50 / P95) | 0.78 / 1.05 ms | 0.75 / 1.12 ms |
-| Empty lines, PTY round trip per line scrolled | 17.3 µs | 711.8 µs |
-| Short text, PTY round trip per line scrolled | 17.3 µs | 1,106.9 µs |
-| Batch scroll of 50,000 empty lines with full history | 1.31 ms | 15.53 ms |
-| Batch scroll of 50,000 short lines with full history | 4.71 ms | 15.99 ms |
-| Terminal process PSS (before short text / after 10,000 lines) | 26.1 / 49.9 MiB | 70.9 / 102.5 MiB |
+Apus 0.2.1 (release), Kitty 0.51.1, Alacritty 0.17.0 and Ghostty 1.4.0-arch2.1 ran in a private 60 Hz Mutter session. All four used 100 × 30 cells of 10 × 22 pixels and a 10,000-line history setting. A dash marks a missing Kitty graphics protocol response and a blank image test.
 
-| PTY throughput (MiB/s, higher is better) | Apus | kitty |
-| --- | ---: | ---: |
-| ASCII | 278.3 | 232.8 |
-| Chinese and English logs | 211.3 | 139.1 |
-| CSI control sequences | 148.7 | 83.2 |
-| Continuous Chinese text with automatic wrapping | 228.6 | 146.4 |
-| Mixed languages | 217.8 | 142.3 |
-| Emoji sequences | 139.7 | 102.3 |
+| Wayland PTY throughput (P50, MiB/s ↑) | Apus | Kitty | Alacritty | Ghostty |
+| --- | ---: | ---: | ---: | ---: |
+| ASCII | 403.2 | 231.6 | 104.2 | 393.3 |
+| Chinese and English logs | 397.7 | 138.2 | 121.3 | 303.7 |
+| CSI control sequences | 194.7 | 83.0 | 109.2 | 124.2 |
+| Continuous Chinese text with automatic wrapping | 411.3 | 146.5 | 123.6 | 400.1 |
+| Mixed languages | 407.7 | 141.5 | 129.3 | 380.6 |
+| Emoji sequences | 186.9 | 101.7 | 125.3 | 65.9 |
+| RGB image | 412.4 | 305.5 | — | 400.3 |
+| RGBA image | 416.8 | 338.4 | — | 403.7 |
+| PNG image | 409.0 | 312.1 | — | 401.5 |
 
-[Test environment, methodology and reproduction commands](docs/benchmarks.md)
+The latest run covered throughput. Startup, scrolling, memory and latency results below come from the previous build on the same machine.
+
+<details>
+<summary>Startup, scrolling and memory</summary>
+
+| Time and memory (P50 ↓) | Apus | Kitty | Alacritty | Ghostty |
+| --- | ---: | ---: | ---: | ---: |
+| Startup to first content submission in the main window | 54.13 ms | 130.34 ms | 82.61 ms | 197.38 ms |
+| Empty lines, PTY round trip per line scrolled | 14.7 µs | 818.7 µs | 26.3 µs | 23.1 µs |
+| Short text, PTY round trip per line scrolled | 14.7 µs | 803.5 µs | 28.9 µs | 23.6 µs |
+| Batch scroll of 50,000 empty lines with full history | 1.52 ms | 14.30 ms | 1.58 ms | 1.75 ms |
+| Batch scroll of 50,000 short lines with full history | 3.38 ms | 15.66 ms | 14.52 ms | 30.95 ms |
+| Terminal process PSS (before short text / after 10,000 lines) | 25.3 / 49.7 MiB | 67.2 / 98.7 MiB | 40.6 / 64.0 MiB | 74.1 / 82.7 MiB |
+
+</details>
+
+<details>
+<summary>Keyboard and image latency</summary>
+
+Apus had the lowest median in each latency row. For one-column moves on XWayland, Kitty had a slightly lower P95.
+
+Each supported case has 200 samples per terminal and backend. XWayland timing starts at the synthetic key request to Mutter or the PTY image write and ends at window pixel readback. The images are 384 × 256 pixels.
+
+| XWayland pixel readback (P50 / P95, ms ↓) | Apus | Kitty | Alacritty | Ghostty |
+| --- | ---: | ---: | ---: | ---: |
+| Key to letter insertion or erasure | 0.948 / 2.144 | 1.266 / 2.804 | 1.222 / 2.879 | 18.602 / 26.206 |
+| Key to caret movement | 0.923 / 2.037 | 1.218 / 2.858 | 1.217 / 2.386 | 18.760 / 26.151 |
+| Key to background change | 0.953 / 2.359 | 1.228 / 2.616 | 1.243 / 3.015 | 18.498 / 25.639 |
+| Cached RGB image, 50 columns | 0.484 / 1.771 | 0.824 / 1.813 | — | 0.965 / 2.639 |
+| Cached RGB image, one column | 0.496 / 1.850 | 0.815 / 1.808 | — | 1.021 / 2.859 |
+| Retransmit RGB | 1.882 / 3.542 | 4.095 / 5.469 | — | 10.950 / 18.461 |
+| Retransmit RGBA | 2.113 / 3.041 | 4.255 / 4.734 | — | 10.077 / 18.861 |
+| Retransmit PNG | 1.982 / 2.695 | 4.178 / 5.616 | — | 10.051 / 18.296 |
+
+Native Wayland timing starts when the client receives the key or the PTY image write starts and ends at the next content commit. This excludes compositor painting and display scanout.
+
+| Native Wayland commit (P50 / P95, ms ↓) | Apus | Kitty | Alacritty | Ghostty |
+| --- | ---: | ---: | ---: | ---: |
+| Key to letter insertion or erasure | 0.163 / 0.199 | 0.334 / 0.436 | 0.541 / 0.625 | 17.193 / 24.811 |
+| Key to caret movement | 0.161 / 0.194 | 0.324 / 0.382 | 0.525 / 0.618 | 17.214 / 24.767 |
+| Key to background change | 0.178 / 0.221 | 0.358 / 0.422 | 0.524 / 0.639 | 16.906 / 24.689 |
+| Cached RGB image, 50 columns | 0.084 / 0.101 | 0.234 / 0.281 | — | 16.902 / 24.773 |
+| Cached RGB image, one column | 0.084 / 0.102 | 0.249 / 0.303 | — | 16.746 / 24.758 |
+
+</details>
+
+[Test environment, methodology and reproduction commands](docs/benchmarks.md) · [Summary CSV](docs/benchmarks.csv)
+
+## Inline images
+
+Apus displays static [Kitty graphics](https://sw.kovidgoyal.net/kitty/graphics-protocol/) and [Sixel](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html) directly in a pane. Try either command with a local image and the corresponding tool installed.
+
+```sh
+kitten icat --transfer-mode stream image.png
+magick image.png sixel:-
+```
+
+- Kitty supports direct RGB, RGBA and PNG data, chunking, zlib compression, image IDs and numbers, cropping, scaling, placement and deletion by ID or number. File and shared-memory transfers, animations and Unicode placeholders are unsupported. Images stack by z-index above the text layer.
+- Sixel supports 7-bit and 8-bit DCS, 256 color registers, RGB and HLS, repetition, transparency and private modes 80, 1070 and 8452.
+- Images are limited to 4096 × 4096 pixels. Each screen holds up to 64 MiB of decoded pixels, 256 named images and 512 placements. The main and alternate screens keep separate image state.
 
 ## Verification
 
@@ -222,7 +280,7 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 
 - Display uses at most the first 32 additional code points per cell. Each process registers up to 16384 distinct sequences. New sequences beyond that fall back to their first code point. Complex shaping across cells is unsupported. Emoji depend on PNG bitmaps in the font and may appear monochrome. Missing bitmaps fall back to outlines, base characters or replacement symbols. Some shells and TUIs calculate their own column widths and may drift out of sync during editing. When a command exceeds the shell editor’s visible area, the terminal can reflow only what the shell echoes. Scrolling back preserves the original row layout.
 - Each renderer caches up to 8191 nonempty glyphs, counting regular and bold separately. If capacity or the device’s per-batch outline buffer runs out, unallocated glyphs appear as hollow squares.
-- The Kitty keyboard protocol is only partially supported. GPU recovery has been tested with simulated loss notifications. Actual driver resets still need verification. Desktop input benchmarks cover only X11 / XWayland and do not measure total physical key-to-photon latency.
+- Apus supports the five [Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) flags. Apus shortcuts take priority. On focus, Apus refreshes Caps Lock and Num Lock from XKB on X11 or from the compositor on Wayland. GPU recovery has been tested with simulated loss notifications. Actual driver resets still need verification. Desktop input benchmarks do not measure total physical key-to-photon latency.
 
 ## Releases
 

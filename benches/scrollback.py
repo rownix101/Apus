@@ -1,4 +1,4 @@
-"""Run inside Apus on the primary screen. Measure scrollback growth and reuse."""
+"""Run inside the terminal on its primary screen. Measure scrollback growth and reuse."""
 
 import argparse
 import csv
@@ -8,7 +8,7 @@ import termios
 import time
 import tty
 
-from pty_throughput import barrier, write
+from pty_throughput import barrier, wait_for_grid, write
 
 
 def memory():
@@ -57,7 +57,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True)
     parser.add_argument("--text", default="", help="short ASCII line to scroll")
+    parser.add_argument("--wait-grid", action="store_true", help="wait for the comparison grid of 100x30")
     args = parser.parse_args()
+    if args.wait_grid:
+        wait_for_grid()
     samples = measure(args.text)
     with open(args.output, "w", newline="") as out:
         writer = csv.writer(out)

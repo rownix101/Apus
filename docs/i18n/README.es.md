@@ -2,11 +2,15 @@
 
 # Apus
 
-[English](../../README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · **Español** · [Français](README.fr.md) · [Deutsch](README.de.md) · [Português (Brasil)](README.pt-BR.md) · [Русский](README.ru.md)
+[English](../../README.md) · [简体中文](README.zh-CN.md) · **Español**
 
-Apus es un prototipo de emulador de terminal para Linux desarrollado en Rust con wgpu. Requiere un entorno gráfico compatible con Vulkan, Fontconfig (`libfontconfig.so.1`) y una fuente monoespaciada. Se recomienda Noto Sans CJK para chino y Noto Color Emoji para emojis en color.
+Apus es un emulador de terminal para Linux con aceleración por GPU, desarrollado en Rust con wgpu. Admite Wayland y XWayland, pestañas, paneles divididos, texto multilingüe e imágenes en la terminal.
+
+[Instalación](#instalación) · [Pruebas de rendimiento](#pruebas-de-rendimiento) · [Limitaciones actuales](#limitaciones-actuales)
 
 ## Instalación
+
+Apus sigue en fase de prototipo. Requiere un entorno gráfico compatible con Vulkan, Fontconfig (`libfontconfig.so.1`) y una fuente monoespaciada. Se recomienda Noto Sans CJK para chino y Noto Color Emoji para emojis en color.
 
 Descarga el paquete de tu distribución desde [GitHub Releases](https://github.com/rownix101/Apus/releases/latest). Ejecuta `uname -m` para ver la arquitectura. A `x86_64` le corresponde `amd64` y a `aarch64`, `arm64`. Ejecuta el comando adecuado en un directorio que solo contenga el paquete elegido.
 
@@ -157,11 +161,11 @@ En Wayland, el arrastre entre ventanas usa coordenadas locales del compositor. E
 3. `font.rs` comparte fuentes ya analizadas. Hasta 4 hilos Rayon expanden en paralelo grandes lotes de contornos nuevos. Las posiciones del atlas se asignan por orden de aparición y los glifos ausentes de la caché se suben en lotes.
 4. La barra y los paneles de una ventana comparten la canalización de cálculo para rasterizar glifos y mantienen atlas separados. `raster.wgsl` filtra las aristas que cruzan cada línea de barrido y calcula el relleno por número de vueltas distinto de cero con muestreo de subpíxeles 4×4. La cobertura reside en un búfer de la GPU con la posición 0 vacía. Al tamaño predeterminado, el atlas crece de 128 a 8192 posiciones de 20×22, a 1 byte por píxel y hasta unos 3.44 MiB. Los mapas de bits en color se asignan aparte.
 5. `screen.rs` comprueba celdas repetidas de 8 en 8 en x86-64 con AVX2 o ARM64 con NEON y empaqueta una sola vez los grupos contiguos idénticos. Una caché de glifos de mapeo directo de 512 entradas evita consultas a la tabla hash cuando acierta. Para menos de 32 celdas o CPU sin esas instrucciones se usa código escalar. `gpu.rs` fusiona actualizaciones contiguas. Cada celda de GPU ocupa 8 bytes para el ID de glifo, dos colores verdaderos y bits de estilo. `scatter.wgsl` escribe en paralelo parches dispersos de una misma carga.
-6. `display.wgsl` redibuja las zonas modificadas en una textura persistente y la GPU copia las filas visibles a la imagen de la ventana. Los cambios completos y fundidos dibujan el fotograma entero directamente. La visualización normal no requiere leer datos de vuelta de la GPU.
+6. `display.wgsl` redibuja las zonas modificadas en una textura persistente y la GPU copia las filas visibles a la imagen de la ventana. Los cambios completos y fundidos dibujan el fotograma entero directamente. Para pequeños cambios de texto y movimientos de imágenes en caché, Apus puede reutilizar píxeles mediante copias en XWayland o subsuperficies sincronizadas en Wayland. Puede leer glifos e imágenes de la GPU de forma asíncrona para preparar la caché. `APUS_X11_BLIT=0` y `APUS_WAYLAND_LAYERS=0` desactivan las respectivas rutas.
 
 ## Canalización asíncrona de CPU y GPU
 
-Por defecto, `APUS_PIPELINE=auto` delega el envío y la presentación en un hilo dedicado si algún panel sube al menos 128 bytes de cuadrícula o añade 16 glifos o más. El hilo principal puede procesar eventos, capturar el siguiente fotograma y preparar glifos. Envía directamente las actualizaciones pequeñas. `APUS_PIPELINE=0` desactiva el hilo y `APUS_PIPELINE=1` fuerza su uso continuo. Si no se puede crear, se vuelve al envío directo.
+Por defecto, `APUS_PIPELINE=auto` delega el envío y la presentación en un hilo dedicado si algún panel sube al menos 128 bytes de cuadrícula o añade 16 glifos o más. El hilo principal puede procesar eventos, capturar el siguiente fotograma y preparar glifos. Envía directamente las actualizaciones pequeñas. `APUS_PIPELINE=0` desactiva el hilo y `APUS_PIPELINE=1` fuerza su uso en cada fotograma Vulkan. Si no se puede crear, se vuelve al envío directo.
 
 Cada ventana espera como máximo un fotograma pendiente de las llamadas de envío y presentación. Se recoge el envío anterior antes de escribir búferes del siguiente fotograma, reconfigurar la cadena de intercambio o cerrar la ventana. El dibujo normal no espera a que la GPU quede libre.
 
@@ -177,28 +181,78 @@ Cada terminal conserva 10 000 líneas por defecto. Normalmente reserva índices 
 
 ## Pruebas de rendimiento
 
-### Mediciones de Apus y kitty
+En este equipo, Apus registró la mediana de caudal del PTY más alta en las nueve pruebas. Alcanzó **411.3 MiB/s** en chino continuo y **407.7 MiB/s** en texto multilingüe, un 2,8 % y un 7,1 % más que Ghostty, respectivamente. Cada mediana reúne 24 muestras. Las diferencias pequeñas variaron entre rondas.
 
-| Prueba | Apus | kitty |
-| --- | ---: | ---: |
-| Inicio hasta el primer envío de contenido de la ventana principal | 72.70 ms | 136.74 ms |
-| XWayland, pulsación hasta cambio de fondo (P50 / P95) | 0.78 / 1.05 ms | 0.75 / 1.12 ms |
-| Líneas vacías, ida y vuelta por PTY al desplazar una línea | 17.3 µs | 711.8 µs |
-| Texto corto, ida y vuelta por PTY al desplazar una línea | 17.3 µs | 1,106.9 µs |
-| Desplazar 50 000 líneas vacías en bloque con historial lleno | 1.31 ms | 15.53 ms |
-| Desplazar 50 000 líneas cortas en bloque con historial lleno | 4.71 ms | 15.99 ms |
-| PSS del terminal (antes del texto corto / tras 10 000 líneas) | 26.1 / 49.9 MiB | 70.9 / 102.5 MiB |
+Se compararon Apus 0.2.1 (release), Kitty 0.51.1, Alacritty 0.17.0 y Ghostty 1.4.0-arch2.1 en una sesión privada de Mutter a 60 Hz. Se usaron 100 × 30 celdas de 10 × 22 píxeles y un historial configurado en 10 000 líneas. El signo «—» indica que el terminal no respondió a la consulta del protocolo gráfico de Kitty ni mostró la imagen.
 
-| Rendimiento de PTY (MiB/s, más es mejor) | Apus | kitty |
-| --- | ---: | ---: |
-| ASCII | 278.3 | 232.8 |
-| Registros en chino e inglés | 211.3 | 139.1 |
-| Secuencias de control CSI | 148.7 | 83.2 |
-| Chino continuo con ajuste automático de línea | 228.6 | 146.4 |
-| Mezcla de idiomas | 217.8 | 142.3 |
-| Emojis compuestos | 139.7 | 102.3 |
+| Caudal del PTY en Wayland (P50, MiB/s ↑) | Apus | Kitty | Alacritty | Ghostty |
+| --- | ---: | ---: | ---: | ---: |
+| ASCII | 403.2 | 231.6 | 104.2 | 393.3 |
+| Registros en chino e inglés | 397.7 | 138.2 | 121.3 | 303.7 |
+| Secuencias de control CSI | 194.7 | 83.0 | 109.2 | 124.2 |
+| Chino continuo con ajuste automático de línea | 411.3 | 146.5 | 123.6 | 400.1 |
+| Mezcla de idiomas | 407.7 | 141.5 | 129.3 | 380.6 |
+| Emojis compuestos | 186.9 | 101.7 | 125.3 | 65.9 |
+| Imagen RGB | 412.4 | 305.5 | — | 400.3 |
+| Imagen RGBA | 416.8 | 338.4 | — | 403.7 |
+| Imagen PNG | 409.0 | 312.1 | — | 401.5 |
 
-[Entorno, método y comandos para reproducir las pruebas](../benchmarks.md)
+La última medición cubrió el caudal. Los datos de inicio, desplazamiento, memoria y latencia corresponden a la versión anterior en el mismo equipo.
+
+<details>
+<summary>Inicio, desplazamiento y memoria</summary>
+
+| Tiempo y memoria (P50 ↓) | Apus | Kitty | Alacritty | Ghostty |
+| --- | ---: | ---: | ---: | ---: |
+| Inicio hasta el primer envío de contenido de la ventana principal | 54.13 ms | 130.34 ms | 82.61 ms | 197.38 ms |
+| Líneas vacías, ida y vuelta por PTY al desplazar una línea | 14.7 µs | 818.7 µs | 26.3 µs | 23.1 µs |
+| Texto corto, ida y vuelta por PTY al desplazar una línea | 14.7 µs | 803.5 µs | 28.9 µs | 23.6 µs |
+| Desplazar 50 000 líneas vacías en bloque con historial lleno | 1.52 ms | 14.30 ms | 1.58 ms | 1.75 ms |
+| Desplazar 50 000 líneas cortas en bloque con historial lleno | 3.38 ms | 15.66 ms | 14.52 ms | 30.95 ms |
+| PSS del terminal (antes del texto corto / tras 10 000 líneas) | 25.3 / 49.7 MiB | 67.2 / 98.7 MiB | 40.6 / 64.0 MiB | 74.1 / 82.7 MiB |
+
+</details>
+
+<details>
+<summary>Latencia de teclado e imágenes</summary>
+
+Apus registró la menor mediana de latencia en todas las filas. Kitty obtuvo un P95 ligeramente menor al mover la imagen una columna en XWayland.
+
+Cada prueba compatible tiene 200 muestras por terminal y entorno. En XWayland se mide desde el envío de la tecla sintética a Mutter o la escritura de la orden de imagen en el PTY hasta la lectura de los píxeles de la ventana. Las imágenes originales miden 384 × 256 píxeles.
+
+| Lectura de píxeles en XWayland (P50 / P95, ms ↓) | Apus | Kitty | Alacritty | Ghostty |
+| --- | ---: | ---: | ---: | ---: |
+| Pulsación hasta insertar o borrar una letra | 0.948 / 2.144 | 1.266 / 2.804 | 1.222 / 2.879 | 18.602 / 26.206 |
+| Pulsación hasta mover el cursor | 0.923 / 2.037 | 1.218 / 2.858 | 1.217 / 2.386 | 18.760 / 26.151 |
+| Pulsación hasta cambiar el fondo | 0.953 / 2.359 | 1.228 / 2.616 | 1.243 / 3.015 | 18.498 / 25.639 |
+| Imagen RGB en caché, salto de 50 columnas | 0.484 / 1.771 | 0.824 / 1.813 | — | 0.965 / 2.639 |
+| Imagen RGB en caché, paso de una columna | 0.496 / 1.850 | 0.815 / 1.808 | — | 1.021 / 2.859 |
+| Retransmisión de RGB | 1.882 / 3.542 | 4.095 / 5.469 | — | 10.950 / 18.461 |
+| Retransmisión de RGBA | 2.113 / 3.041 | 4.255 / 4.734 | — | 10.077 / 18.861 |
+| Retransmisión de PNG | 1.982 / 2.695 | 4.178 / 5.616 | — | 10.051 / 18.296 |
+
+En Wayland nativo se mide desde la recepción de la tecla por el cliente o el inicio de la escritura en el PTY hasta el siguiente envío de contenido. Se excluyen el dibujo del compositor y el barrido de la pantalla.
+
+| Envío en Wayland nativo (P50 / P95, ms ↓) | Apus | Kitty | Alacritty | Ghostty |
+| --- | ---: | ---: | ---: | ---: |
+| Pulsación hasta insertar o borrar una letra | 0.163 / 0.199 | 0.334 / 0.436 | 0.541 / 0.625 | 17.193 / 24.811 |
+| Pulsación hasta mover el cursor | 0.161 / 0.194 | 0.324 / 0.382 | 0.525 / 0.618 | 17.214 / 24.767 |
+| Pulsación hasta cambiar el fondo | 0.178 / 0.221 | 0.358 / 0.422 | 0.524 / 0.639 | 16.906 / 24.689 |
+| Imagen RGB en caché, salto de 50 columnas | 0.084 / 0.101 | 0.234 / 0.281 | — | 16.902 / 24.773 |
+| Imagen RGB en caché, paso de una columna | 0.084 / 0.102 | 0.249 / 0.303 | — | 16.746 / 24.758 |
+
+</details>
+
+[Entorno, método y comandos para reproducir las pruebas](../benchmarks.md) · [Resumen en CSV](../benchmarks.csv)
+
+## Imágenes en la terminal
+
+Apus muestra imágenes estáticas mediante el protocolo gráfico de Kitty y Sixel. Instala la herramienta correspondiente y ejecuta uno de estos comandos.
+
+```sh
+kitten icat --transfer-mode stream image.png
+magick image.png sixel:-
+```
 
 ## Verificación
 
@@ -222,7 +276,7 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 
 - Se muestran hasta 32 puntos de código adicionales por celda. Cada proceso registra hasta 16384 combinaciones y después usa solo el primer punto de las nuevas. No hay composición tipográfica compleja entre celdas. Los emojis dependen de los mapas PNG de la fuente y pueden aparecer en blanco y negro. Si faltan se usan contornos, caracteres base o símbolos de sustitución. Algunos shells y TUI calculan su propia anchura y pueden desincronizarse al editar. Si un comando excede la parte visible del editor, solo se redistribuye lo que devuelve el shell. El historial conserva las líneas originales.
 - Cada renderizador almacena hasta 8191 glifos no vacíos, contando por separado normales y negritas. Si falta capacidad o se agota el búfer de contornos por lote del dispositivo, los glifos sin asignar aparecen como cuadrados huecos.
-- La compatibilidad con el protocolo de teclado Kitty es parcial. La recuperación de GPU se ha probado con pérdidas simuladas. Faltan reinicios reales del controlador. Las pruebas de entrada solo cubren X11 / XWayland y no miden la latencia total desde la pulsación física hasta la emisión de luz.
+- La compatibilidad con el protocolo de teclado Kitty es parcial. La recuperación de GPU se ha probado con pérdidas simuladas. Faltan reinicios reales del controlador. Las pruebas de entrada no miden la latencia total desde la pulsación física hasta la emisión de luz.
 
 ## Publicación
 

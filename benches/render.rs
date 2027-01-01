@@ -38,6 +38,51 @@ struct Workload {
     page: bool,
 }
 
+// Encode once outside the timed loop. Random pixels exercise transfer bandwidth,
+// while the gradient keeps the same decoded size but compresses well.
+fn png_upload(gradient: bool) -> String {
+    let mut pixels = Vec::with_capacity(384 * 256 * 3);
+    let mut state = 42u32;
+    for y in 0..256 {
+        for x in 0..384 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            if gradient {
+                pixels.extend_from_slice(&[x as u8, y as u8, (x + y) as u8]);
+            } else {
+                pixels.extend_from_slice(&state.to_le_bytes()[..3]);
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, 384, 256);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_filter(if gradient {
+            png::Filter::Sub
+        } else {
+            png::Filter::NoFilter
+        });
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&pixels)
+            .unwrap();
+    }
+    let encoded = base64_simd::STANDARD.encode_to_string(bytes);
+    let mut upload = String::new();
+    let mut header = "a=T,i=1,p=1,C=1,q=2,f=100,c=48,r=12,";
+    let mut chunks = encoded.as_bytes().chunks(4096);
+    while let Some(chunk) = chunks.next() {
+        let more = u8::from(chunks.len() != 0);
+        let data = std::str::from_utf8(chunk).unwrap();
+        write!(upload, "\x1b_G{header}m={more};{data}\x1b\\").unwrap();
+        header = "";
+    }
+    upload
+}
+
 impl Workload {
     fn new(case: &str, width: u32, height: u32, count: usize) -> Self {
         let cell = config::active().cell;
@@ -56,12 +101,41 @@ impl Workload {
             .unwrap();
         }
         seed.push_str("\r\x1b[2K");
+        // 384 x 256 RGB, 96 full Kitty chunks. Build the stream outside timed frames.
+        let mut upload = String::new();
+        if matches!(case, "image_static" | "image_move" | "image_upload") {
+            let chunk = "/wAAAP8AAAD/////".repeat(256);
+            for n in 0..96 {
+                let header = if n == 0 {
+                    "a=T,i=1,p=1,C=1,q=2,f=24,s=384,v=256,c=48,r=12,"
+                } else {
+                    ""
+                };
+                write!(
+                    upload,
+                    "\x1b_G{header}m={};{chunk}\x1b\\",
+                    u8::from(n != 95)
+                )
+                .unwrap();
+            }
+        } else if matches!(case, "image_png" | "image_png_gradient") {
+            upload = png_upload(case == "image_png_gradient");
+        }
+        if !upload.is_empty() {
+            seed.push_str("\x1b[?25l\x1b[H");
+            seed.push_str(&upload);
+        }
         let frames = (0..count)
             .map(|i| {
                 let x = i % (columns - 1) + 1;
                 let letter = (b'a' + (i % 26) as u8) as char;
                 match case {
-                    "expose" | "pan" => String::new(),
+                    "image_upload" | "image_png" | "image_png_gradient" => upload.clone(),
+                    "image_move" => format!(
+                        "\x1b[1;{}H\x1b_Ga=p,i=1,p=1,C=1,q=2,c=48,r=12\x1b\\",
+                        i % 16 + 1
+                    ),
+                    "image_static" | "expose" | "pan" => String::new(),
                     "cursor" => format!("\x1b[{x}G"),
                     "typing" => format!("{}{letter}", if x == 1 { "\r\x1b[K" } else { "" }),
                     "status" => format!(
@@ -313,6 +387,7 @@ fn replay(
     let mut parser: Processor = Default::default();
     let mut motion = Motion::with_cell(theme.cell);
     motion.set_theme(&theme);
+    term.set_graphics_cell(theme.cell.width(), theme.cell.height());
     parser.advance(&mut term, work.seed.as_bytes());
     let mut samples = Vec::with_capacity(work.frames.len() - WARMUP);
     let mut pending = VecDeque::with_capacity(in_flight);
@@ -498,7 +573,18 @@ fn main() {
             .split(',')
         {
             assert!(
-                CASES.contains(&case) || matches!(case, "emoji" | "emoji_mixed" | "emoji_cold"),
+                CASES.contains(&case)
+                    || matches!(
+                        case,
+                        "emoji"
+                            | "emoji_mixed"
+                            | "emoji_cold"
+                            | "image_static"
+                            | "image_move"
+                            | "image_upload"
+                            | "image_png"
+                            | "image_png_gradient"
+                    ),
                 "unknown workload {case}"
             );
             let work = Workload::new(case, width, height, frames + WARMUP);

@@ -15,6 +15,7 @@ fdinfo fields. Timings are client-side intervals, including logging overhead.
 import argparse
 import bisect
 import collections
+from contextlib import contextmanager
 import csv
 import json
 import os
@@ -26,6 +27,9 @@ import subprocess
 import tempfile
 import threading
 import time
+
+
+PRESS = re.compile(r"wl_keyboard[#@]\d+\.key\((\d+), \d+, (\d+), 1\)")
 
 
 def produce():
@@ -80,10 +84,13 @@ def monitor(app):
             time.sleep(.25)
 
 
-def drive(app, rounds):
-    # The private bus is created by main(). Refuse to send input to another compositor.
+def remote_session(app):
+    # Connect to the private bus explicitly. Refuse to send input to another compositor.
     from gi.repository import Gio, GLib
-    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    flags = Gio.DBusConnectionFlags
+    bus = Gio.DBusConnection.new_for_address_sync(
+        Path("bus").read_text().strip(), flags.AUTHENTICATION_CLIENT | flags.MESSAGE_BUS_CONNECTION,
+        None, None)
     service = "org.gnome.Mutter.RemoteDesktop"
 
     owner = bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus",
@@ -101,8 +108,14 @@ def drive(app, rounds):
 
     def send(name, sig="", *args):
         if app.poll() is not None:
-            raise RuntimeError(f"Apus exited {app.returncode}")
+            raise RuntimeError(f"Terminal exited {app.returncode}")
         call(path, service + ".Session", name, GLib.Variant(f"({sig})", args))
+
+    return send
+
+
+def drive(app, rounds):
+    send = remote_session(app)
 
     def move(x, y):
         send("NotifyPointerMotionRelative", "dd", x, y)
@@ -171,17 +184,28 @@ def wait_for(path, process):
     raise TimeoutError(path)
 
 
-def run(binary, rounds):
+@contextmanager
+def private_mutter(*, xwayland=False):
+    """Serve a fresh private bus and headless display in the caller's empty directory."""
     with tempfile.TemporaryDirectory(prefix="apus-wl-") as runtime:
         env = os.environ.copy()
-        for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "APUS_BACKEND", "APUS_SOCKET"):
+        for key in ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "APUS_BACKEND", "APUS_SOCKET"):
             env.pop(key, None)
-        env.update(XDG_RUNTIME_DIR=runtime, XDG_CONFIG_HOME=runtime, GSETTINGS_BACKEND="memory")
+        env.update(XDG_RUNTIME_DIR=runtime, XDG_CONFIG_HOME=runtime, GSETTINGS_BACKEND="memory",
+                   GTK_A11Y="none")
         # Run only the test compositor on a fresh bus. Capture its address rather
         # than relying on any Mutter service already running on the desktop.
         with open("mutter.log", "w") as log:
-            launch = 'echo "$DBUS_SESSION_BUS_ADDRESS" >bus; echo $$ >compositor; exec mutter --headless --no-x11 --virtual-monitor 1600x1000@60 --wayland-display apus-test'
-            server = subprocess.Popen(["dbus-run-session", "--", "sh", "-c", launch],
+            launch = 'echo "$DBUS_SESSION_BUS_ADDRESS" >bus; echo $$ >compositor; exec "$@"'
+            command = ["mutter", "--headless", "--virtual-monitor", "1600x1000@60",
+                       "--wayland-display", "apus-test"]
+            if xwayland:
+                # Only Mutter knows the newly allocated X server number and auth file.
+                command.extend(["--", "sh", "-c",
+                                'echo "$DISPLAY $XAUTHORITY" >xdisplay; exec sleep infinity'])
+            else:
+                command.append("--no-x11")
+            server = subprocess.Popen(["dbus-run-session", "--", "sh", "-c", launch, "bench", *command],
                                       env=env, stderr=log, start_new_session=True)
             try:
                 wait_for(Path("bus"), server)
@@ -194,43 +218,56 @@ def run(binary, rounds):
                 else:
                     raise TimeoutError("Mutter socket")
                 env.update(DBUS_SESSION_BUS_ADDRESS=Path("bus").read_text().strip(),
-                           WAYLAND_DISPLAY="apus-test", SHELL=str(Path.cwd() / "producer"),
-                           APUS_STATS="1", WAYLAND_DEBUG="client")
-                os.environ["DBUS_SESSION_BUS_ADDRESS"] = env["DBUS_SESSION_BUS_ADDRESS"]
-                producer = Path("producer")
-                producer.write_text(Path(__file__).read_text())
-                producer.chmod(0o700)
-                with open("trace", "w") as trace:
-                    app = subprocess.Popen([binary, env["SHELL"]], env=env, stderr=trace)
-                    sampler = threading.Thread(target=monitor, args=(app,))
-                    sampler.start()
-                    try:
-                        wait_for(Path("pane1"), app)
-                        with socket.socket(socket.AF_UNIX) as client:
-                            client.settimeout(5)
-                            client.connect(Path("pane1").read_text())
-                            client.sendall(b"1 tab new")
-                            client.shutdown(socket.SHUT_WR)
-                            if client.recv(128) != b"ok":
-                                raise RuntimeError("cannot create second tab")
-                        wait_for(Path("pane2"), app)
-                        drive(app, rounds)
-                    finally:
-                        Path("stop").touch()
-                        try:
-                            app.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            app.kill()
-                            app.wait()
-                            raise
-                        sampler.join()
-                    if app.returncode:
-                        raise RuntimeError(f"Apus exited {app.returncode}")
+                           WAYLAND_DISPLAY="apus-test", WAYLAND_DEBUG="client")
+                if xwayland:
+                    wait_for(Path("xdisplay"), server)
+                    display, auth = Path("xdisplay").read_text().strip().split(maxsplit=1)
+                    if (not re.fullmatch(r":\d+", display) or Path(auth).parent != Path(runtime)
+                            or not Path(auth).is_file()):
+                        raise RuntimeError("Invalid private XWayland display")
+                    env.update(DISPLAY=display, XAUTHORITY=auth, XMODIFIERS="@im=none")
+                yield env
             finally:
                 if server.poll() is None:
                     os.killpg(server.pid, signal.SIGTERM)
                     server.wait(timeout=5)
                 Path("bus").unlink(missing_ok=True)
+                if xwayland:
+                    Path("xdisplay").unlink(missing_ok=True)
+
+
+def run(binary, rounds):
+    with private_mutter() as env:
+        env.update(SHELL=str(Path.cwd() / "producer"), APUS_STATS="1")
+        producer = Path("producer")
+        producer.write_text(Path(__file__).read_text())
+        producer.chmod(0o700)
+        with open("trace", "w") as trace:
+            app = subprocess.Popen([binary, env["SHELL"]], env=env, stderr=trace)
+            sampler = threading.Thread(target=monitor, args=(app,))
+            sampler.start()
+            try:
+                wait_for(Path("pane1"), app)
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(5)
+                    client.connect(Path("pane1").read_text())
+                    client.sendall(b"1 tab new")
+                    client.shutdown(socket.SHUT_WR)
+                    if client.recv(128) != b"ok":
+                        raise RuntimeError("cannot create second tab")
+                wait_for(Path("pane2"), app)
+                drive(app, rounds)
+            finally:
+                Path("stop").touch()
+                try:
+                    app.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    app.kill()
+                    app.wait()
+                    raise
+                sampler.join()
+            if app.returncode:
+                raise RuntimeError(f"Apus exited {app.returncode}")
 
 
 def distribution(samples):
@@ -256,6 +293,7 @@ def summarize(root):
     inputs = collections.defaultdict(list)
     initial = None
     devices = 0
+    serials = set()
     registry = set()
     shm = set()
     stamp = re.compile(r"^\[(\d+):(\d+):([\d.]+)\]")
@@ -306,7 +344,9 @@ def summarize(root):
                 elif ".axis_discrete(" in line:
                     events["wheel"] += 1
                     inputs["wheel_to_next_buffer"].append(t)
-                elif ".key(" in line and ", 15, 1)" in line:
+                elif (key := PRESS.search(line)) and key[2] == "15" and key[1] not in serials:
+                    # winit and the lock-state listener see the same keyboard serial.
+                    serials.add(key[1])
                     events["tab_keys"] += 1
                     inputs["tab_to_next_buffer"].append(t)
                 elif "start_drag(" in line:

@@ -13,16 +13,29 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
+from input_latency import calibration_cell, finish_keyboard, start_keyboard
+from pty_throughput import wait_for_grid, write
 from Xlib import XK, X, display, protocol
 
 now = time.perf_counter
 
 
-def producer(title, log, case, rows, hz):
+def producer(title, log, case, rows, hz, calibrate=False):
     import tty
 
     tty.setraw(0)
+    if calibrate:
+        wait_for_grid()
+        write(f"\033]2;{title}\007\033[?25l\033[48;2;0;0;0m\033[2J"
+              "\033[6;8H\033[48;2;255;0;0m \033[0m".encode())
+        deadline = now() + 10
+        while not Path(log + ".ready").exists():
+            if now() > deadline:
+                raise TimeoutError("No calibration signal")
+            time.sleep(.005)
+        write(b"\033[H\033[2J")
     cols, height = os.get_terminal_size()
     if case == "cold":
         import unicodedata
@@ -44,7 +57,7 @@ def producer(title, log, case, rows, hz):
         )
         if sys.stdin.buffer.read(5) != b"\033[15~":
             raise RuntimeError("unexpected key")
-        os.write(1, (payload + "\033[H\033[48;2;255;255;255m  ").encode())
+        write((payload + "\033[H\033[48;2;255;255;255m  ").encode())
         sys.stdin.buffer.read(1)
         return
     symbols = {
@@ -85,7 +98,7 @@ def producer(title, log, case, rows, hz):
                 marker = (
                     f"\0337\033[1;3H\033[48;2;{c};{255 - c};100m  \033[0m\0338".encode()
                 )
-                os.write(1, chunks[(i * (rows + 1)) % len(chunks)] + marker)
+                write(chunks[(i * (rows + 1)) % len(chunks)] + marker)
                 i += 1
                 if i % 10 == 0:
                     print(i, now(), file=out)
@@ -97,17 +110,19 @@ def summary(values):
     return [round(v[round((len(v) - 1) * p)] * 1000, 3) for p in (0.5, 0.95, 0.99, 1)]
 
 
-def run(binary, case="emoji", rows="8", hz="120", seconds="6"):
-    d = display.Display()
+def run(binary, case="emoji", rows="8", hz="120", seconds="6", *, options=(),
+        private_env=None, raw=None):
+    d = display.Display(private_env["DISPLAY"] if private_env else None)
     root = d.screen().root
     title = "apus-scroll-" + secrets.token_hex(10)
-    env = os.environ.copy()
+    env = (private_env or os.environ).copy()
     env.pop("WAYLAND_DISPLAY", None)
     with tempfile.TemporaryDirectory() as tmp:
         log = tmp + "/keys"
         proc = subprocess.Popen(
             [
                 binary,
+                *options,
                 sys.executable,
                 os.path.abspath(__file__),
                 "--child",
@@ -116,9 +131,11 @@ def run(binary, case="emoji", rows="8", hz="120", seconds="6"):
                 case,
                 rows,
                 hz,
+                *(["calibrate"] if private_env else []),
             ],
             env=env,
         )
+        remote = None
         try:
             for _ in range(100):
                 time.sleep(0.05)
@@ -135,6 +152,16 @@ def run(binary, case="emoji", rows="8", hz="120", seconds="6"):
             else:
                 raise RuntimeError("benchmark window missing")
             w = found[0]
+            x, y = 15, 42
+            if private_env:
+                time.sleep(.3)
+                left, top, width, height = calibration_cell(w)
+                if (width, height) != (10, 22):
+                    raise RuntimeError(f"Unexpected cell size {width}x{height}")
+                x = left - 7 * width + width // 2
+                y = top - 5 * height + height // 2
+                remote = start_keyboard(proc)
+                Path(log + ".ready").touch()
             time.sleep(1)
             g = w.get_geometry()
             frames, sent, echoes = [], [], []
@@ -146,26 +173,30 @@ def run(binary, case="emoji", rows="8", hz="120", seconds="6"):
                     white = len(sent) % 2 == 0
                     code = d.keysym_to_keycode(XK.XK_F5 if white else XK.XK_F6)
                     sent.append(now())
-                    for event in (protocol.event.KeyPress, protocol.event.KeyRelease):
-                        w.send_event(
-                            event(
-                                time=int(time.monotonic() * 1000) & 0xFFFFFFFF,
-                                root=root,
-                                window=w,
-                                child=X.NONE,
-                                root_x=0,
-                                root_y=0,
-                                event_x=0,
-                                event_y=0,
-                                state=0,
-                                detail=code,
-                                same_screen=1,
-                            ),
-                            event_mask=0,
-                        )
-                    d.flush()
+                    if remote:
+                        remote("NotifyKeyboardKeycode", "ub", code - 8, True)
+                        remote("NotifyKeyboardKeycode", "ub", code - 8, False)
+                    else:
+                        for event in (protocol.event.KeyPress, protocol.event.KeyRelease):
+                            w.send_event(
+                                event(
+                                    time=int(time.monotonic() * 1000) & 0xFFFFFFFF,
+                                    root=root,
+                                    window=w,
+                                    child=X.NONE,
+                                    root_x=0,
+                                    root_y=0,
+                                    event_x=0,
+                                    event_y=0,
+                                    state=0,
+                                    detail=code,
+                                    same_screen=1,
+                                ),
+                                event_mask=0,
+                            )
+                        d.flush()
                     next_key = sent[-1] + rng.uniform(0.032, 0.058)
-                pixels = w.get_image(15, 42, 21, 1, X.ZPixmap, 0xFFFFFFFF).data
+                pixels = w.get_image(x, y, 21, 1, X.ZPixmap, 0xFFFFFFFF).data
                 t = now()
                 if pixels[80:83] != last:
                     frames.append(t)
@@ -174,17 +205,12 @@ def run(binary, case="emoji", rows="8", hz="120", seconds="6"):
                     if pixels[:3] == bytes([255 if white else 0]) * 3:
                         echoes.append(t)
                         if case == "cold":
-                            print(
-                                json.dumps(
-                                    {
-                                        "case": case,
-                                        "size": [g.width, g.height],
-                                        "rows": int(rows),
-                                        "echo_ms": round((t - sent[0]) * 1000, 3),
-                                    }
-                                )
-                            )
-                            return
+                            return {
+                                "case": case,
+                                "size": [g.width, g.height],
+                                "rows": int(rows),
+                                "echo_ms": round((t - sent[0]) * 1000, 3),
+                            }
                     elif t - sent[-1] > 2:
                         raise RuntimeError(
                             f"echo timeout {pixels[:3]} after {len(echoes)} echoes"
@@ -201,34 +227,31 @@ def run(binary, case="emoji", rows="8", hz="120", seconds="6"):
                     if float(t) >= start
                 ]
                 rate = (ticks[-1][0] - ticks[0][0]) / (ticks[-1][1] - ticks[0][1])
-            assert len(received) == len(sent) and len(frames) > 2
+            if len(received) != len(sent) or len(frames) < 3:
+                raise RuntimeError("Missing PTY replies or scroll markers")
             gaps = [b - a for a, b in itertools.pairwise(frames)]
-            print(
-                json.dumps(
-                    {
-                        "case": case,
-                        "rows": int(rows),
-                        "hz": int(hz),
-                        "size": [g.width, g.height],
-                        "lines_s": round(rate * int(rows)),
-                        "fps": round(len(gaps) / sum(gaps), 2),
-                        "frames": len(gaps),
-                        "over20ms": sum(x > 0.020 for x in gaps),
-                        "frame_ms": summary(gaps),
-                        "keys": len(sent),
-                        "pty_ms": summary([b - a for a, b in zip(sent, received)]),
-                        "echo_ms": summary([b - a for a, b in zip(sent, echoes)]),
-                    }
-                )
-            )
+            if raw is not None:
+                raw.extend((b - a) * 1000 for a, b in zip(sent, echoes, strict=True))
+            return {
+                "case": case,
+                "rows": int(rows),
+                "hz": int(hz),
+                "size": [g.width, g.height],
+                "lines_s": round(rate * int(rows)),
+                "fps": round(len(gaps) / sum(gaps), 2),
+                "frames": len(gaps),
+                "over20ms": sum(x > 0.020 for x in gaps),
+                "frame_ms": summary(gaps),
+                "keys": len(sent),
+                "pty_ms": summary([b - a for a, b in zip(sent, received)]),
+                "echo_ms": summary([b - a for a, b in zip(sent, echoes)]),
+            }
         finally:
-            proc.terminate()
-            proc.wait()
-            d.close()
+            finish_keyboard(proc, d, remote)
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "--child":
-        producer(*sys.argv[2:5], int(sys.argv[5]), int(sys.argv[6]))
+        producer(*sys.argv[2:5], int(sys.argv[5]), int(sys.argv[6]), "calibrate" in sys.argv[7:])
     else:
-        run(*sys.argv[1:])
+        print(json.dumps(run(*sys.argv[1:])))

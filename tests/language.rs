@@ -158,9 +158,7 @@ fn translated_readmes_keep_the_same_sections_examples_and_measurements() {
             })
             .collect()
     }
-    for tag in [
-        "zh-CN", "zh-TW", "ja", "ko", "es", "fr", "de", "pt-BR", "ru",
-    ] {
+    for tag in ["zh-CN", "es"] {
         let file = format!("docs/i18n/README.{tag}.md");
         assert!(english.contains(&format!("]({file})")));
         let translated = fs::read_to_string(root.join(&file)).unwrap();
