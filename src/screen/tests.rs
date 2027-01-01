@@ -269,12 +269,17 @@ fn word_selection_highlights_and_copies_without_dragging() {
 
     let mut term = Term::new(Default::default(), &TermSize::new(24, 2), VoidListener);
     let mut parser: Processor = Default::default();
-    parser.advance(&mut term, "a apus.toml 中文 b".as_bytes());
+    parser.advance(&mut term, "a apus.toml 中文 (x(y))".as_bytes());
     let mut motion = Motion::default();
     let mut screen = Screen::default();
     let now = Instant::now();
     screen.capture(&mut term, &mut motion, now);
-    for (column, expected, span) in [(5, "apus.toml", 2..11), (13, "中文", 12..16)] {
+    for (column, expected, span) in [
+        (5, "apus.toml", 2..11),
+        (13, "中文", 12..16),
+        (17, "(x(y))", 17..23),
+        (22, "(x(y))", 17..23),
+    ] {
         term.selection = Some(Selection::new(
             SelectionType::Semantic,
             Point::new(Line(0), Column(column)),

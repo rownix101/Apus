@@ -83,3 +83,7 @@ and consecutive identical titles skip window notifications.
 Term::damage_at clips partial damage to the displayed scroll offset.
 The renderer uses this while the animated viewport is still moving toward
 the grid's target offset. Term::damage keeps its original behavior.
+
+Apus disables the optional regex-search feature. Bracket matching, semantic
+selection and line navigation remain available without regex-automata.
+The terminfo lookup uses std::env::home_dir directly on Linux.

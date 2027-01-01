@@ -7,9 +7,9 @@ use wgpu::*;
 #[ignore = "requires Vulkan"]
 fn cursor_and_page_pixels() {
     let adapter =
-        pollster::block_on(Instance::default().request_adapter(&Default::default())).unwrap();
+        crate::block_on(Instance::default().request_adapter(&Default::default())).unwrap();
     let (device, queue) =
-        pollster::block_on(adapter.request_device(&DeviceDescriptor::default())).unwrap();
+        crate::block_on(adapter.request_device(&DeviceDescriptor::default())).unwrap();
     let format = TextureFormat::Rgba8Unorm;
     let texture = device.create_texture(&TextureDescriptor {
         label: None,

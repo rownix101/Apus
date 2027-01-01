@@ -135,8 +135,8 @@ impl Uploads {
 #[ignore = "requires Vulkan"]
 fn saturated_ring_falls_back_and_reuses_completed_slots() {
     let adapter =
-        pollster::block_on(Instance::default().request_adapter(&Default::default())).unwrap();
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        crate::block_on(Instance::default().request_adapter(&Default::default())).unwrap();
+    let (device, queue) = crate::block_on(adapter.request_device(&Default::default())).unwrap();
     let mut ring = Uploads::new(&device, &queue, UploadMode::Ring);
     let read = device.create_buffer(&BufferDescriptor {
         label: None,

@@ -424,7 +424,7 @@ impl Frame {
         // Attach a dragged toplevel before its first presentation. Defer
         // Vulkan setup to draw() so it doesn't stall the compositor grab.
         let gpu = decorated.then(|| {
-            pollster::block_on(window::Gpu::new(window.clone()))
+            apus::block_on(window::Gpu::new(window.clone()))
                 .unwrap_or_else(|e| fatal(config::messages().vulkan, e))
         });
         Ok(Self {
@@ -634,7 +634,7 @@ impl Frame {
             // Drop the previous swapchain and drain its submission thread before
             // configuring a new surface for the same native window.
             self.gpu = None;
-            match pollster::block_on(window::Gpu::new(self.window.clone())) {
+            match apus::block_on(window::Gpu::new(self.window.clone())) {
                 Ok(gpu) => {
                     self.size = gpu.size();
                     self.gpu = Some(gpu);

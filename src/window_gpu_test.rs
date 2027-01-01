@@ -6,9 +6,8 @@ use wgpu::*;
 #[test]
 #[ignore = "requires Vulkan and fontconfig"]
 fn tab_switch_reuses_only_visible_renderers() {
-    let adapter =
-        pollster::block_on(Instance::default().request_adapter(&Default::default())).unwrap();
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let adapter = apus::block_on(Instance::default().request_adapter(&Default::default())).unwrap();
+    let (device, queue) = apus::block_on(adapter.request_device(&Default::default())).unwrap();
     let format = TextureFormat::Bgra8UnormSrgb;
     let labels = Renderer::new(&device, &queue, format, Mode::Full);
     let mut renderers = HashMap::new();
@@ -156,7 +155,7 @@ fn duplicate_resize_skips_swapchain_rebuild_but_restore_does_not() {
             .unwrap(),
     );
     let weak = Arc::downgrade(&window);
-    let mut gpu = pollster::block_on(Gpu::new(window)).unwrap();
+    let mut gpu = apus::block_on(Gpu::new(window)).unwrap();
     let size = gpu.size();
     let start = Instant::now();
     let changes = (0..32).filter(|_| gpu.resize(size).is_some()).count();
@@ -209,7 +208,7 @@ fn wayland_previews_share_device_and_release_windows() {
             .unwrap(),
         );
         let weak = Arc::downgrade(&window);
-        (pollster::block_on(Gpu::new(window)).unwrap(), weak)
+        (apus::block_on(Gpu::new(window)).unwrap(), weak)
     };
     let (main, owner) = create();
     let lifetime = Rc::downgrade(&main.graphics);

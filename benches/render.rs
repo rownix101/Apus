@@ -453,8 +453,7 @@ fn main() {
     let frames = var("APUS_FRAMES", 128);
     let rounds = var("APUS_ROUNDS", 3);
     assert!((1..=4096).contains(&frames) && rounds > 0 && in_flight <= 4096);
-    let adapter =
-        pollster::block_on(Instance::default().request_adapter(&Default::default())).unwrap();
+    let adapter = apus::block_on(Instance::default().request_adapter(&Default::default())).unwrap();
     let features = if adapter.features().contains(TIMESTAMPS) && var("APUS_TIMESTAMPS", 1) != 0 {
         TIMESTAMPS
     } else {
@@ -465,7 +464,7 @@ fn main() {
         adapter.get_info(),
         !features.is_empty()
     );
-    let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
+    let (device, queue) = apus::block_on(adapter.request_device(&DeviceDescriptor {
         required_features: features,
         ..Default::default()
     }))

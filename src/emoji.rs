@@ -21,18 +21,19 @@ pub fn decode(strike: RasterGlyphImage<'_>, width: u32, height: u32) -> Option<V
     if info.color_type != png::ColorType::Rgba || (info.width, info.height) != (w, h) {
         return None;
     }
-    let source = image::RgbaImage::from_raw(w, h, data)?;
-    Some(fit_cell(source, width, height))
+    if info.buffer_size() != data.len() || data.len() != (w * h * 4) as usize {
+        return None;
+    }
+    Some(fit_cell(&data, (w, h), width, height))
 }
 
 // Preserve the strike's aspect ratio while keeping the full tile stride
 // expected by the shader. Leave unused rows or columns transparent.
-fn fit_cell(source: image::RgbaImage, width: u32, height: u32) -> Vec<u32> {
-    let (w, h) = source.dimensions();
+fn fit_cell(source: &[u8], (w, h): (u32, u32), width: u32, height: u32) -> Vec<u32> {
     let scale = (width as f32 / w as f32).min(height as f32 / h as f32);
     let fitted_w = ((w as f32 * scale).round() as u32).max(1);
     let fitted_h = ((h as f32 * scale).round() as u32).max(1);
-    let pixels = resample(source, fitted_w, fitted_h);
+    let pixels = resample(source, (w, h), fitted_w, fitted_h);
     if (fitted_w, fitted_h) == (width, height) {
         return pixels;
     }
@@ -49,13 +50,12 @@ fn fit_cell(source: image::RgbaImage, width: u32, height: u32) -> Vec<u32> {
     tile
 }
 
-fn resample(source: image::RgbaImage, width: u32, height: u32) -> Vec<u32> {
+fn resample(source: &[u8], (w, h): (u32, u32), width: u32, height: u32) -> Vec<u32> {
     // All glyphs in a bitmap strike normally share dimensions. Keep one
     // filter plan per worker; font or zoom changes replace it.
     thread_local! {
         static PLAN: std::cell::RefCell<Option<Plan>> = const { std::cell::RefCell::new(None) };
     }
-    let (w, h) = source.dimensions();
     PLAN.with_borrow_mut(|slot| {
         let size = [w, h, width, height];
         if slot.as_ref().is_none_or(|plan| plan.size != size) {
@@ -66,7 +66,7 @@ fn resample(source: image::RgbaImage, width: u32, height: u32) -> Vec<u32> {
                 row: vec![[0.; 4]; w as usize],
             });
         }
-        slot.as_mut().unwrap().apply(&source)
+        slot.as_mut().unwrap().apply(source)
     })
 }
 
@@ -168,7 +168,7 @@ fn cached_filter_matches_lanczos_at_different_zooms() {
             let n = x * 19 + y * 173;
             image::Rgba([n as u8, (n * 7) as u8, (n * 11) as u8, (n * 31) as u8])
         });
-        let actual = resample(src.clone(), width, height);
+        let actual = resample(&src, (w, h), width, height);
         for p in src.pixels_mut() {
             let a = u16::from(p[3]);
             for v in &mut p.0[..3] {
@@ -192,7 +192,7 @@ fn transparent_rgb_does_not_tint_edges() {
             image::Rgba([0, 255, 0, 0])
         }
     });
-    let pixels = resample(source, 11, 23);
+    let pixels = resample(&source, source.dimensions(), 11, 23);
     assert_eq!(pixels.len(), 11 * 23);
     let [r, g, b, a] = pixels[5].to_le_bytes();
     assert!((120..=135).contains(&a));
@@ -209,7 +209,7 @@ fn emoji_fit_is_centered_and_preserves_proportions() {
         (16, 16, 16, 16, 16, 16),
     ] {
         let source = image::RgbaImage::from_pixel(w, h, image::Rgba([255; 4]));
-        let tile = fit_cell(source, width, height);
+        let tile = fit_cell(&source, (w, h), width, height);
         assert_eq!(tile.len(), (width * height) as usize);
         let left = (width - expected_w) / 2;
         let top = (height - expected_h) / 2;

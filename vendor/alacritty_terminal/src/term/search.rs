@@ -1,25 +1,34 @@
 use std::cmp::max;
-use std::error::Error;
-use std::mem;
-use std::ops::RangeInclusive;
 
-use log::{debug, warn};
-pub use regex_automata::hybrid::BuildError;
-use regex_automata::hybrid::dfa::{Builder, Cache, Config, DFA};
-use regex_automata::nfa::thompson::Config as ThompsonConfig;
-use regex_automata::util::syntax::Config as SyntaxConfig;
-use regex_automata::{Anchored, Input, MatchKind};
-
-use crate::grid::{BidirectionalIterator, Dimensions, GridIterator, Indexed};
-use crate::index::{Boundary, Column, Direction, Point, Side};
+use crate::grid::{BidirectionalIterator, Dimensions};
+use crate::index::{Column, Point};
 use crate::term::Term;
-use crate::term::cell::{Cell, Flags};
+use crate::term::cell::Flags;
+
+#[cfg(feature = "regex-search")]
+pub use regex_automata::hybrid::BuildError;
+#[cfg(feature = "regex-search")]
+use {
+    crate::grid::{GridIterator, Indexed},
+    crate::index::{Boundary, Direction, Side},
+    crate::term::cell::Cell,
+    log::{debug, warn},
+    regex_automata::hybrid::dfa::{Builder, Cache, Config, DFA},
+    regex_automata::nfa::thompson::Config as ThompsonConfig,
+    regex_automata::util::syntax::Config as SyntaxConfig,
+    regex_automata::{Anchored, Input, MatchKind},
+    std::error::Error,
+    std::mem,
+    std::ops::RangeInclusive,
+};
 
 /// Used to match equal brackets, when performing a bracket-pair selection.
 const BRACKET_PAIRS: [(char, char); 4] = [('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')];
 
+#[cfg(feature = "regex-search")]
 pub type Match = RangeInclusive<Point>;
 
+#[cfg(feature = "regex-search")]
 /// Terminal regex search state.
 #[derive(Clone, Debug)]
 pub struct RegexSearch {
@@ -29,6 +38,7 @@ pub struct RegexSearch {
     right_fdfa: LazyDfa,
 }
 
+#[cfg(feature = "regex-search")]
 impl RegexSearch {
     /// Build the forward and backward search DFAs.
     pub fn new(search: &str) -> Result<RegexSearch, Box<BuildError>> {
@@ -78,6 +88,7 @@ impl RegexSearch {
     }
 }
 
+#[cfg(feature = "regex-search")]
 /// Runtime-evaluated DFA.
 #[derive(Clone, Debug)]
 struct LazyDfa {
@@ -87,6 +98,7 @@ struct LazyDfa {
     match_all: bool,
 }
 
+#[cfg(feature = "regex-search")]
 impl LazyDfa {
     fn new(
         search: &str,
@@ -116,6 +128,7 @@ impl LazyDfa {
     }
 }
 
+#[cfg(feature = "regex-search")]
 impl<T> Term<T> {
     /// Get next search match in the specified direction.
     pub fn search_next(
@@ -467,7 +480,9 @@ impl<T> Term<T> {
             _ => (),
         }
     }
+}
 
+impl<T> Term<T> {
     /// Find next matching bracket.
     pub fn bracket_search(&self, point: Point) -> Option<Point> {
         let start_char = self.grid[point].c;
@@ -616,6 +631,7 @@ impl<T> Term<T> {
     }
 }
 
+#[cfg(feature = "regex-search")]
 /// Iterator over regex matches.
 pub struct RegexIter<'a, T> {
     point: Point,
@@ -626,6 +642,7 @@ pub struct RegexIter<'a, T> {
     done: bool,
 }
 
+#[cfg(feature = "regex-search")]
 impl<'a, T> RegexIter<'a, T> {
     pub fn new(
         start: Point,
@@ -656,6 +673,7 @@ impl<'a, T> RegexIter<'a, T> {
     }
 }
 
+#[cfg(feature = "regex-search")]
 impl<T> Iterator for RegexIter<'_, T> {
     type Item = Match;
 
@@ -684,7 +702,7 @@ impl<T> Iterator for RegexIter<'_, T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "regex-search"))]
 mod tests {
     use super::*;
 
@@ -1143,27 +1161,6 @@ mod tests {
     }
 
     #[test]
-    fn newline_breaking_semantic() {
-        #[rustfmt::skip]
-        let term = mock_term("\
-            test abc\r\n\
-            def test\
-        ");
-
-        // Start at last character.
-        let start = term.semantic_search_left(Point::new(Line(0), Column(7)));
-        let end = term.semantic_search_right(Point::new(Line(0), Column(7)));
-        assert_eq!(start, Point::new(Line(0), Column(5)));
-        assert_eq!(end, Point::new(Line(0), Column(7)));
-
-        // Start at first character.
-        let start = term.semantic_search_left(Point::new(Line(1), Column(0)));
-        let end = term.semantic_search_right(Point::new(Line(1), Column(0)));
-        assert_eq!(start, Point::new(Line(1), Column(0)));
-        assert_eq!(end, Point::new(Line(1), Column(2)));
-    }
-
-    #[test]
     fn inline_word_search() {
         #[rustfmt::skip]
         let term = mock_term("\
@@ -1177,18 +1174,6 @@ mod tests {
         let match_start = Point::new(Line(0), Column(20));
         let match_end = Point::new(Line(1), Column(2));
         assert_eq!(term.regex_search_left(&mut regex, start, end), Some(match_start..=match_end));
-    }
-
-    #[test]
-    fn fullwidth_semantic() {
-        #[rustfmt::skip]
-        let mut term = mock_term("test－x－test");
-        term.config.semantic_escape_chars = "－".into();
-
-        let start = term.semantic_search_left(Point::new(Line(0), Column(6)));
-        let end = term.semantic_search_right(Point::new(Line(0), Column(6)));
-        assert_eq!(start, Point::new(Line(0), Column(6)));
-        assert_eq!(end, Point::new(Line(0), Column(6)));
     }
 
     #[test]
@@ -1247,5 +1232,45 @@ mod tests {
         let match_start = Point::new(Line(1), Column(0));
         let match_end = Point::new(Line(0), Column(2));
         assert_eq!(term.regex_search_left(&mut regex, start, end), Some(match_end..=match_start));
+    }
+}
+
+#[cfg(test)]
+mod semantic_tests {
+    use super::*;
+    use crate::index::Line;
+    use crate::term::test::mock_term;
+
+    #[test]
+    fn newline_breaking_semantic() {
+        #[rustfmt::skip]
+        let term = mock_term("\
+            test abc\r\n\
+            def test\
+        ");
+
+        // Start at last character.
+        let start = term.semantic_search_left(Point::new(Line(0), Column(7)));
+        let end = term.semantic_search_right(Point::new(Line(0), Column(7)));
+        assert_eq!(start, Point::new(Line(0), Column(5)));
+        assert_eq!(end, Point::new(Line(0), Column(7)));
+
+        // Start at first character.
+        let start = term.semantic_search_left(Point::new(Line(1), Column(0)));
+        let end = term.semantic_search_right(Point::new(Line(1), Column(0)));
+        assert_eq!(start, Point::new(Line(1), Column(0)));
+        assert_eq!(end, Point::new(Line(1), Column(2)));
+    }
+
+    #[test]
+    fn fullwidth_semantic() {
+        #[rustfmt::skip]
+        let mut term = mock_term("test－x－test");
+        term.config.semantic_escape_chars = "－".into();
+
+        let start = term.semantic_search_left(Point::new(Line(0), Column(6)));
+        let end = term.semantic_search_right(Point::new(Line(0), Column(6)));
+        assert_eq!(start, Point::new(Line(0), Column(6)));
+        assert_eq!(end, Point::new(Line(0), Column(6)));
     }
 }

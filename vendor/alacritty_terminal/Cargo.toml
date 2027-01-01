@@ -11,19 +11,19 @@ edition = "2024"
 rust-version = "1.85.0"
 
 [features]
-default = ["serde"]
+default = ["serde", "regex-search"]
+regex-search = ["dep:regex-automata"]
 serde = ["dep:serde", "bitflags/serde", "vte/serde"]
 
 [dependencies]
 base64 = "0.22.0"
 rtrb = "0.3.6"
 bitflags = "2.4.1"
-home = "0.5.5"
 libc = "0.2"
 log = "0.4"
 parking_lot = "0.12.0"
 polling = "3.8.0"
-regex-automata = "0.4.3"
+regex-automata = { version = "0.4.3", optional = true }
 unicode-width = "0.2.0"
 unicode-segmentation = "1"
 vte = { path = "../vte", version = "0.15.0", default-features = false, features = ["std", "ansi"] }

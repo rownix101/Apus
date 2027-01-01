@@ -39,9 +39,8 @@ struct Compare {
 impl Compare {
     fn new() -> Self {
         let adapter =
-            pollster::block_on(Instance::default().request_adapter(&Default::default())).unwrap();
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+            apus::block_on(Instance::default().request_adapter(&Default::default())).unwrap();
+        let (device, queue) = apus::block_on(adapter.request_device(&Default::default())).unwrap();
         let paths = [Mode::Full, Mode::Direct, Mode::Incremental].map(|mode| Replay {
             term: Term::new(
                 Config {

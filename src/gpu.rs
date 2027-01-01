@@ -1076,8 +1076,8 @@ fn rasterize(
 #[ignore = "requires Vulkan, fontconfig and CJK fonts"]
 fn raster_and_reuse() {
     let adapter =
-        pollster::block_on(Instance::default().request_adapter(&Default::default())).unwrap();
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        crate::block_on(Instance::default().request_adapter(&Default::default())).unwrap();
+    let (device, queue) = crate::block_on(adapter.request_device(&Default::default())).unwrap();
     let mut fonts = Fonts::new();
     assert_eq!(fonts.glyph('A'), 1);
     assert_eq!(fonts.glyph('中'), 2);

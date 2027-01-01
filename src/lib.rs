@@ -1,6 +1,8 @@
 #![recursion_limit = "256"]
 //! Common windowed and offscreen terminal renderer.
 mod emoji;
+mod executor;
+pub use executor::block_on;
 mod font;
 mod fontconfig;
 pub use font::prewarm_fonts;
