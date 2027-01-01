@@ -226,7 +226,7 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 
 ## Veröffentlichung
 
-GitHub Actions baut, testet und paketiert auf nativen x86_64- und ARM64-Runnern mit Ubuntu 26.04. Nach Pushes auf main, Pull Requests oder manuellen Läufen sind die Artefakte im Workflow verfügbar. Ein Tag passend zur Version in Cargo.toml wie `v0.2.0` löst erst nach Erfolg beider Architekturen ein GitHub Release aus.
+GitHub Actions baut, testet und paketiert auf nativen x86_64- und ARM64-Runnern mit Ubuntu 26.04. Nach Pushes auf main, Pull Requests oder manuellen Läufen sind die Artefakte im Workflow verfügbar. Ein Tag passend zur Version in Cargo.toml wie `v0.2.1` löst erst nach Erfolg beider Architekturen ein GitHub Release aus.
 
 Entwicklung und Tests verwenden stabiles Rust. Das separate Profil `dist` optimiert Apus, alacritty_terminal und vte auf Geschwindigkeit, andere Abhängigkeiten und die Standardbibliothek auf Größe. Es aktiviert vollständiges LTO, entfernt Symbole und Backtraces der Standardbibliothek und bricht bei panic sofort ab. Auf Build-Systemen mit glibc 2.36 oder neuer komprimiert das Paketskript relative Relokationen mit RELR. Diese Pakete erfordern einen kompatiblen dynamischen Lader. Nutze zur Absturzdiagnose einen normalen Entwicklungsbuild.
 

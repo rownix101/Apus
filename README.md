@@ -226,7 +226,7 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 
 ## Releases
 
-GitHub Actions builds, tests and packages on native x86_64 and ARM64 runners with Ubuntu 26.04. Workflow artifacts are available for pushes to main, pull requests and manual runs. Pushing a tag matching the Cargo.toml version, such as `v0.2.0`, publishes a GitHub Release only after both architectures succeed.
+GitHub Actions builds, tests and packages on native x86_64 and ARM64 runners with Ubuntu 26.04. Workflow artifacts are available for pushes to main, pull requests and manual runs. Pushing a tag matching the Cargo.toml version, such as `v0.2.1`, publishes a GitHub Release only after both architectures succeed.
 
 Development and testing use stable Rust. The separate `dist` profile optimizes Apus, alacritty_terminal and vte for speed and favors size for other dependencies and the standard library. Releases use full LTO, strip symbols and standard library backtraces, and abort on panic. On build hosts with glibc 2.36 or later, packaging also enables RELR compression of relative relocations. These builds require a dynamic loader with RELR support. Use a regular development build for crash debugging.
 

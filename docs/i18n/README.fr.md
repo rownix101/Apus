@@ -226,7 +226,7 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 
 ## Publication
 
-GitHub Actions compile, teste et produit les paquets sur des exécuteurs natifs x86_64 et ARM64 sous Ubuntu 26.04. Les artefacts sont disponibles dans le workflow après un envoi sur main, une demande de fusion ou un lancement manuel. Une étiquette correspondant à Cargo.toml, par exemple `v0.2.0`, ne publie une version GitHub Release qu’après réussite des deux architectures.
+GitHub Actions compile, teste et produit les paquets sur des exécuteurs natifs x86_64 et ARM64 sous Ubuntu 26.04. Les artefacts sont disponibles dans le workflow après un envoi sur main, une demande de fusion ou un lancement manuel. Une étiquette correspondant à Cargo.toml, par exemple `v0.2.1`, ne publie une version GitHub Release qu’après réussite des deux architectures.
 
 Le développement et les tests utilisent Rust stable. Le profil `dist` privilégie la vitesse pour Apus, alacritty_terminal et vte et la taille pour les autres dépendances et la bibliothèque standard. Il active le LTO complet, supprime les symboles et les traces de la bibliothèque standard et interrompt le processus en cas de panic. Avec glibc 2.36 ou plus récente, le script compresse aussi les relocalisations relatives avec RELR. Ces paquets nécessitent un chargeur dynamique compatible. Pour analyser un plantage, utilisez une compilation de développement.
 

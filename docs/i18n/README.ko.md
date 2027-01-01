@@ -226,7 +226,7 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 
 ## 배포
 
-GitHub Actions는 Ubuntu 26.04의 x86_64와 ARM64 네이티브 러너에서 빌드, 테스트, 패키징을 실행합니다. main 푸시, PR, 수동 실행 시 워크플로에서 결과물을 받을 수 있습니다. Cargo.toml 버전과 일치하는 태그(예 `v0.2.0`)를 푸시하면 두 아키텍처가 모두 성공한 뒤 GitHub Release를 게시합니다.
+GitHub Actions는 Ubuntu 26.04의 x86_64와 ARM64 네이티브 러너에서 빌드, 테스트, 패키징을 실행합니다. main 푸시, PR, 수동 실행 시 워크플로에서 결과물을 받을 수 있습니다. Cargo.toml 버전과 일치하는 태그(예 `v0.2.1`)를 푸시하면 두 아키텍처가 모두 성공한 뒤 GitHub Release를 게시합니다.
 
 개발과 테스트는 안정 버전 Rust를 사용합니다. 별도 `dist` 프로필은 Apus, alacritty_terminal, vte는 속도, 다른 의존성과 표준 라이브러리는 크기에 최적화합니다. 전체 LTO를 켜고 심볼과 표준 라이브러리 역추적을 제거하며 panic 시 즉시 종료합니다. glibc 2.36 이상 빌드 환경에서는 RELR 상대 재배치 테이블 압축도 켜므로 RELR 지원 동적 로더가 필요합니다. 충돌 디버깅에는 일반 개발 빌드를 권장합니다.
 
